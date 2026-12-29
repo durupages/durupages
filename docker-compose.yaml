@@ -77,7 +77,9 @@ services:
       retries: 20
 
   minio:
-    image: minio/minio:latest
+    # MinIO no longer publishes images on Docker Hub or quay.io. Pinned by digest
+    # because Chainguard's free images only offer the moving "latest" tags.
+    image: cgr.dev/chainguard/minio:latest@sha256:e8f093ed06f689c29bc6eb714971b0ccbf9134b564a8dea129df3d7acfad55ab
     container_name: durupages-minio
     command: server /data --console-address ":9001"
     environment:
@@ -94,7 +96,8 @@ services:
   # on MinIO readiness (host-side health probe) before invoking it; the minio
   # image itself ships no shell tooling for a container healthcheck.
   minio-setup:
-    image: minio/mc:latest
+    # -dev: the plain image has no shell for the entrypoint below.
+    image: cgr.dev/chainguard/minio-client:latest-dev@sha256:98ceb3d0c1bd6f332ae2ebc09b4cac24da475a2f81f8cc3dfd14e0d337db8665
     container_name: durupages-minio-setup
     depends_on:
       minio:

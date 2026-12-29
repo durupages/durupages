@@ -1188,7 +1188,7 @@ services:
   postgres:
     image: postgres:16
   minio:                    # S3 호환 Storage
-    image: minio/minio
+    image: cgr.dev/chainguard/minio
   controller:               # 로컬 빌드 이미지, k3s kubeconfig 사용
     build: { target: controller }
     environment: [KUBECONFIG=/kube/kubeconfig, ...]
