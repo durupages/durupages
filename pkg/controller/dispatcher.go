@@ -38,7 +38,7 @@ const (
 )
 
 // pod is the controller's view of a single worker pod. All fields are guarded
-// by the owning tenant's mutex.
+// by the owning pool's mutex.
 type pod struct {
 	name     string
 	phase    podPhase
@@ -65,11 +65,17 @@ type pod struct {
 	drainDeadline time.Time
 }
 
-// tenant holds one tenant's pod pool and its dispatcher. pods and
-// pendingPlacement are guarded by mu.
-type tenant struct {
-	id string
-	c  *Controller
+// pool is a set of worker pods that serve the same requests, with the dispatcher
+// that assigns requests to them. pods and pendingPlacement are guarded by mu.
+//
+// Every tenant has a pool of its own (dedicatedPool). Assigning requests depends
+// on the pool alone. Creating and removing pods also needs the tenant, whose
+// settings decide how many there are and what they look like.
+type pool struct {
+	id string // also the key of its queue
+	// tenantID is the tenant the pods belong to.
+	tenantID string
+	c        *Controller
 
 	mu   sync.Mutex
 	pods map[string]*pod
@@ -87,8 +93,9 @@ type tenant struct {
 // stream. The settle handshake guarantees a reserved slot is never leaked: at
 // most one of {dispatcher delivers a lease, waiter times out} wins.
 type waiter struct {
-	ctx    context.Context
-	pageID string
+	ctx      context.Context
+	tenantID string
+	pageID   string
 
 	mu      sync.Mutex
 	settled bool
@@ -97,10 +104,10 @@ type waiter struct {
 
 // ---- signalling helpers -------------------------------------------------
 
-// signalSlot raises the tenant's slotFreed signal without blocking.
-func (t *tenant) signalSlot() {
+// signalSlot raises the pool's slotFreed signal without blocking.
+func (pl *pool) signalSlot() {
 	select {
-	case t.slotFreed <- struct{}{}:
+	case pl.slotFreed <- struct{}{}:
 	default:
 	}
 }
@@ -109,15 +116,15 @@ func (t *tenant) signalSlot() {
 
 // tryReserve picks the best ready pod with a free slot for pageID, reserves a
 // slot on it (increments inFlight) and returns it, or nil when the whole pool
-// is at the hard cap. The caller must hold t.mu.
+// is at the hard cap. The caller must hold pl.mu.
 //
 // Preference: pods that already have pageID loaded win; among equally-preferred
 // pods the least-loaded one wins (spreads load and minimises lazy loads).
-func (t *tenant) tryReserve(pageID string) *pod {
-	cap := t.c.opts.Defaults.MaxConcurrencyPerPod
+func (pl *pool) tryReserve(pageID string) *pod {
+	cap := pl.c.opts.Defaults.MaxConcurrencyPerPod
 	var best *pod
 	bestLoaded := false
-	for _, p := range t.pods {
+	for _, p := range pl.pods {
 		if p.phase != phaseReady || p.inFlight >= cap {
 			continue
 		}
@@ -142,24 +149,24 @@ func (t *tenant) tryReserve(pageID string) *pod {
 }
 
 // releaseSlot decrements a pod's in-flight count (never below zero) and updates
-// its idle timestamp. The caller must hold t.mu.
-func (t *tenant) releaseSlot(p *pod) {
+// its idle timestamp. The caller must hold pl.mu.
+func (pl *pool) releaseSlot(p *pod) {
 	if p.inFlight > 0 {
 		p.inFlight--
 	}
 	if p.inFlight == 0 {
-		p.idleSince = t.c.now()
+		p.idleSince = pl.c.now()
 	}
 }
 
 // ---- dispatcher loop ----------------------------------------------------
 
-// dispatch is the single per-tenant goroutine that pairs Queue.Dequeue with
+// dispatch is the single per-pool goroutine that pairs Queue.Dequeue with
 // freed slots. It runs until the controller context is cancelled.
-func (t *tenant) dispatch() {
-	c := t.c
+func (pl *pool) dispatch() {
+	c := pl.c
 	for {
-		item, err := c.opts.Queue.Dequeue(c.ctx, t.id)
+		item, err := c.opts.Queue.Dequeue(c.ctx, pl.id)
 		if err != nil {
 			return // controller shutting down
 		}
@@ -168,25 +175,25 @@ func (t *tenant) dispatch() {
 			continue // requester already gone
 		}
 
-		t.mu.Lock()
-		t.pendingPlacement = true
-		t.mu.Unlock()
+		pl.mu.Lock()
+		pl.pendingPlacement = true
+		pl.mu.Unlock()
 
-		p := t.reserveBlocking(w)
+		p := pl.reserveBlocking(w)
 
-		t.mu.Lock()
-		t.pendingPlacement = false
-		t.mu.Unlock()
+		pl.mu.Lock()
+		pl.pendingPlacement = false
+		pl.mu.Unlock()
 
 		if p == nil {
 			continue // waiter timed out; it emits TIMEOUT on its own
 		}
-		lease, err := c.buildLease(t, p, item.PageID)
+		lease, err := c.buildLease(pl, p, w.tenantID, item.PageID)
 		if err != nil {
-			t.mu.Lock()
-			t.releaseSlot(p)
-			t.mu.Unlock()
-			t.signalSlot()
+			pl.mu.Lock()
+			pl.releaseSlot(p)
+			pl.mu.Unlock()
+			pl.signalSlot()
 			continue
 		}
 		if !deliver(w, lease) {
@@ -199,19 +206,19 @@ func (t *tenant) dispatch() {
 // reserveBlocking waits until a slot is free for the waiter's page or the
 // waiter's context is done. It returns the reserved pod, or nil on timeout /
 // shutdown.
-func (t *tenant) reserveBlocking(w *waiter) *pod {
+func (pl *pool) reserveBlocking(w *waiter) *pod {
 	for {
-		t.mu.Lock()
-		p := t.tryReserve(w.pageID)
-		t.mu.Unlock()
+		pl.mu.Lock()
+		p := pl.tryReserve(w.pageID)
+		pl.mu.Unlock()
 		if p != nil {
 			return p
 		}
 		select {
-		case <-t.slotFreed:
+		case <-pl.slotFreed:
 		case <-w.ctx.Done():
 			return nil
-		case <-t.c.ctx.Done():
+		case <-pl.c.ctx.Done():
 			return nil
 		}
 	}
@@ -259,7 +266,10 @@ func (c *Controller) takeWaiter(id string) *waiter {
 // buildLease reserves nothing (the slot is already reserved); it re-reads the
 // page's active deployment at grant time, signs a lease and records it for
 // release/watchdog. On error the caller releases the slot.
-func (c *Controller) buildLease(t *tenant, p *pod, pageID string) (*api.Lease, error) {
+//
+// The lease names the page's tenant, not the pool: it is what the worker checks
+// and what usage is billed to.
+func (c *Controller) buildLease(pl *pool, p *pod, tenantID, pageID string) (*api.Lease, error) {
 	deploymentID := ""
 	requestTimeout := c.opts.Defaults.RequestTimeout
 	if pg, err := c.opts.Provider.GetPage(c.ctx, pageID); err == nil {
@@ -275,7 +285,7 @@ func (c *Controller) buildLease(t *tenant, p *pod, pageID string) (*api.Lease, e
 
 	sig, err := workerauth.IssueLease(c.opts.SigningKey, workerauth.LeaseClaims{
 		LeaseID:      leaseID,
-		TenantID:     t.id,
+		TenantID:     tenantID,
 		PageID:       pageID,
 		DeploymentID: deploymentID,
 		RequestID:    requestID,
@@ -287,7 +297,7 @@ func (c *Controller) buildLease(t *tenant, p *pod, pageID string) (*api.Lease, e
 	c.leaseMu.Lock()
 	c.leases[leaseID] = &leaseRec{
 		id:       leaseID,
-		tenantID: t.id,
+		poolID:   pl.id,
 		podName:  p.name,
 		deadline: deadline,
 	}
@@ -316,16 +326,16 @@ func (c *Controller) releaseLease(leaseID string) bool {
 	}
 	lr.released = true
 	delete(c.leases, leaseID)
-	tenantID, podName := lr.tenantID, lr.podName
+	poolID, podName := lr.poolID, lr.podName
 	c.leaseMu.Unlock()
 
-	t := c.getTenant(tenantID)
-	t.mu.Lock()
-	if p := t.pods[podName]; p != nil {
-		t.releaseSlot(p)
+	pl := c.getPool(poolID)
+	pl.mu.Lock()
+	if p := pl.pods[podName]; p != nil {
+		pl.releaseSlot(p)
 	}
-	t.mu.Unlock()
-	t.signalSlot()
+	pl.mu.Unlock()
+	pl.signalSlot()
 	return true
 }
 
@@ -346,33 +356,33 @@ func (c *Controller) dropLeasesForPod(podName string) {
 
 // ---- scale-up (per request) ---------------------------------------------
 
-// maybeScaleUp runs the scaler's DesiredPods judgment for the tenant and, when
+// maybeScaleUp runs the scaler's DesiredPods judgment for the pool and, when
 // desired exceeds ready+creating pods, creates the shortfall (clamped to the
 // tenant pod ceiling). Creation is asynchronous but the creating entry is added
 // synchronously so concurrent requests don't over-provision.
-func (c *Controller) maybeScaleUp(t *tenant) {
-	tenantObj := c.tenantConfig(c.ctx, t.id)
+func (c *Controller) maybeScaleUp(pl *pool) {
+	tenantObj := c.tenantConfig(c.ctx, pl.tenantID)
 	maxPods := resolveMaxPods(tenantObj, c.opts.Defaults.MaxConcurrency)
 
-	t.mu.Lock()
-	st := c.scaleStateLocked(t, tenantObj)
+	pl.mu.Lock()
+	st := c.scaleStateLocked(pl, tenantObj)
 	desired := c.opts.Scaler.DesiredPods(c.ctx, st)
 	if desired > maxPods {
 		desired = maxPods // controller enforces the ceiling
 	}
-	effective := t.readyCreatingCountLocked()
+	effective := pl.readyCreatingCountLocked()
 	specs := make([]PodSpec, 0)
 	for effective < desired {
-		name := podName(t.id)
-		spec, err := c.buildPodSpec(tenantObj, t.id, name)
+		name := podName(pl.tenantID)
+		spec, err := c.buildPodSpec(tenantObj, pl.tenantID, name)
 		if err != nil {
 			// Requests keep queueing and eventually time out, which on its own
 			// looks like a capacity problem; say what actually went wrong.
 			slog.Error("controller: cannot build worker pod spec, skipping scale-up",
-				"tenant", t.id, "err", err)
+				"tenant", pl.tenantID, "err", err)
 			break
 		}
-		t.pods[name] = &pod{
+		pl.pods[name] = &pod{
 			name:      name,
 			phase:     phaseCreating,
 			loaded:    map[string]string{},
@@ -388,27 +398,27 @@ func (c *Controller) maybeScaleUp(t *tenant) {
 		specs = append(specs, spec)
 		effective++
 	}
-	t.mu.Unlock()
+	pl.mu.Unlock()
 
 	for _, spec := range specs {
 		spec := spec
 		go func() {
 			if err := c.opts.Pods.Create(c.ctx, spec); err != nil {
-				t.mu.Lock()
-				delete(t.pods, spec.Name)
-				t.mu.Unlock()
+				pl.mu.Lock()
+				delete(pl.pods, spec.Name)
+				pl.mu.Unlock()
 			}
 		}()
 	}
 }
 
 // scaleStateLocked builds a TenantScaleState snapshot. The caller must hold
-// t.mu.
-func (c *Controller) scaleStateLocked(t *tenant, tenantObj *provider.Tenant) scaler.TenantScaleState {
+// pl.mu.
+func (c *Controller) scaleStateLocked(pl *pool, tenantObj *provider.Tenant) scaler.TenantScaleState {
 	var inFlight int
 	var ready []scaler.PodState
 	var creating []scaler.PodRef
-	for _, p := range t.pods {
+	for _, p := range pl.pods {
 		switch p.phase {
 		case phaseReady:
 			inFlight += p.inFlight
@@ -422,7 +432,7 @@ func (c *Controller) scaleStateLocked(t *tenant, tenantObj *provider.Tenant) sca
 			creating = append(creating, scaler.PodRef{Name: p.name})
 		}
 	}
-	depth, _ := c.opts.Queue.Depth(c.ctx, t.id)
+	depth, _ := c.opts.Queue.Depth(c.ctx, pl.id)
 	return scaler.TenantScaleState{
 		Tenant:       tenantObj,
 		InFlight:     inFlight,
@@ -440,10 +450,10 @@ func (c *Controller) scaleStateLocked(t *tenant, tenantObj *provider.Tenant) sca
 }
 
 // readyCreatingCountLocked counts pods that count toward the pod ceiling
-// (ready + creating). The caller must hold t.mu.
-func (t *tenant) readyCreatingCountLocked() int {
+// (ready + creating). The caller must hold pl.mu.
+func (pl *pool) readyCreatingCountLocked() int {
 	n := 0
-	for _, p := range t.pods {
+	for _, p := range pl.pods {
 		if p.phase == phaseReady || p.phase == phaseCreating {
 			n++
 		}
@@ -542,7 +552,7 @@ func (s *routerServer) AcquireSlot(req *api.AcquireSlotRequest, stream api.Route
 		return status.Error(codes.NotFound, "controller: page not found")
 	}
 	tenantID := page.TenantID
-	t := c.getTenant(tenantID)
+	pl := c.getPool(dedicatedPool(tenantID))
 
 	// Queue timeout: page value clamped to the controller maximum.
 	qt := c.opts.Defaults.QueueTimeout
@@ -556,30 +566,30 @@ func (s *routerServer) AcquireSlot(req *api.AcquireSlotRequest, stream api.Route
 	defer cancel()
 
 	// Scale judgment runs on every request (ARCHITECTURE 6.4).
-	c.maybeScaleUp(t)
+	c.maybeScaleUp(pl)
 
 	// Immediate assignment fast path: only when nobody is waiting, to preserve
 	// FIFO. Depth>0 or a pending placement means queued requests come first.
-	t.mu.Lock()
-	depth, _ := c.opts.Queue.Depth(ctx, tenantID)
-	if depth == 0 && !t.pendingPlacement {
-		if p := t.tryReserve(pageID); p != nil {
-			t.mu.Unlock()
-			lease, err := c.buildLease(t, p, pageID)
+	pl.mu.Lock()
+	depth, _ := c.opts.Queue.Depth(ctx, pl.id)
+	if depth == 0 && !pl.pendingPlacement {
+		if p := pl.tryReserve(pageID); p != nil {
+			pl.mu.Unlock()
+			lease, err := c.buildLease(pl, p, tenantID, pageID)
 			if err != nil {
-				t.mu.Lock()
-				t.releaseSlot(p)
-				t.mu.Unlock()
-				t.signalSlot()
+				pl.mu.Lock()
+				pl.releaseSlot(p)
+				pl.mu.Unlock()
+				pl.signalSlot()
 				return status.Error(codes.Internal, "controller: lease signing failed")
 			}
 			return stream.Send(grantedEvent(lease))
 		}
 	}
-	t.mu.Unlock()
+	pl.mu.Unlock()
 
 	// Enqueue and wait for the dispatcher to pair us with a slot.
-	w := &waiter{ctx: ctx, pageID: pageID, result: make(chan *api.Lease, 1)}
+	w := &waiter{ctx: ctx, tenantID: tenantID, pageID: pageID, result: make(chan *api.Lease, 1)}
 	item := queue.Item{
 		ID:         randID(),
 		PageID:     pageID,
@@ -589,7 +599,7 @@ func (s *routerServer) AcquireSlot(req *api.AcquireSlotRequest, stream api.Route
 	c.registerWaiter(item.ID, w)
 	defer c.unregisterWaiter(item.ID)
 
-	ticket, err := c.opts.Queue.Enqueue(ctx, tenantID, item)
+	ticket, err := c.opts.Queue.Enqueue(ctx, pl.id, item)
 	if err != nil {
 		if ctx.Err() != nil {
 			return stream.Send(timeoutEvent())
@@ -649,13 +659,13 @@ func (s *workerServer) Register(ctx context.Context, req *api.RegisterRequest) (
 		return nil, status.Error(codes.Unauthenticated, "controller: token does not match tenant/pod")
 	}
 
-	t := c.getTenant(req.GetTenantId())
-	t.mu.Lock()
-	p := t.pods[req.GetPodName()]
+	pl := c.getPool(dedicatedPool(claims.Tenant))
+	pl.mu.Lock()
+	p := pl.pods[req.GetPodName()]
 	if p == nil {
 		// Adoption path (reconcile or restart): trust the valid JWT.
 		p = &pod{name: req.GetPodName(), loaded: map[string]string{}, createdAt: c.now()}
-		t.pods[req.GetPodName()] = p
+		pl.pods[req.GetPodName()] = p
 	}
 	p.endpoint = req.GetEndpoint()
 	p.phase = phaseReady
@@ -666,8 +676,8 @@ func (s *workerServer) Register(ctx context.Context, req *api.RegisterRequest) (
 	if p.inFlight == 0 {
 		p.idleSince = c.now()
 	}
-	t.mu.Unlock()
-	t.signalSlot()
+	pl.mu.Unlock()
+	pl.signalSlot()
 
 	return &api.RegisterResponse{
 		HeartbeatIntervalSeconds: int64(c.opts.HeartbeatInterval / time.Second),
@@ -715,7 +725,7 @@ func (s *workerServer) Heartbeat(stream api.WorkerService_HeartbeatServer) error
 	if err != nil {
 		return err
 	}
-	t := c.getTenant(claims.Tenant)
+	pl := c.getPool(dedicatedPool(claims.Tenant))
 	podName := claims.Pod
 
 	for {
@@ -727,8 +737,8 @@ func (s *workerServer) Heartbeat(stream api.WorkerService_HeartbeatServer) error
 		var resp api.HeartbeatResponse
 		var deleteIdle bool
 
-		t.mu.Lock()
-		if p := t.pods[podName]; p != nil {
+		pl.mu.Lock()
+		if p := pl.pods[podName]; p != nil {
 			loaded := make(map[string]string, len(req.GetLoadedPages()))
 			for _, lp := range req.GetLoadedPages() {
 				loaded[lp.GetPageId()] = lp.GetDeploymentId()
@@ -746,13 +756,13 @@ func (s *workerServer) Heartbeat(stream api.WorkerService_HeartbeatServer) error
 				}
 			}
 		}
-		t.mu.Unlock()
+		pl.mu.Unlock()
 
 		if err := stream.Send(&resp); err != nil {
 			return err
 		}
 		if deleteIdle {
-			go c.deletePod(t, podName)
+			go c.deletePod(pl, podName)
 		}
 	}
 }
@@ -789,19 +799,19 @@ func (c *Controller) authClaims(ctx context.Context) (*workerauth.Claims, error)
 
 // deletePod removes a pod from the pool, deletes it via the PodManager and
 // forgets its leases. Safe to call more than once for the same pod.
-func (c *Controller) deletePod(t *tenant, name string) {
-	t.mu.Lock()
-	p := t.pods[name]
+func (c *Controller) deletePod(pl *pool, name string) {
+	pl.mu.Lock()
+	p := pl.pods[name]
 	if p == nil {
-		t.mu.Unlock()
+		pl.mu.Unlock()
 		return
 	}
-	delete(t.pods, name)
-	t.mu.Unlock()
+	delete(pl.pods, name)
+	pl.mu.Unlock()
 
 	_ = c.opts.Pods.Delete(c.ctx, name)
 	c.dropLeasesForPod(name)
-	t.signalSlot()
+	pl.signalSlot()
 }
 
 // ---- event constructors -------------------------------------------------

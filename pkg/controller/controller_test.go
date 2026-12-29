@@ -165,7 +165,7 @@ func (e *testEnv) acquireAsync(ctx context.Context, tenant, page string) <-chan 
 }
 
 func (e *testEnv) podInFlight(tenant, pod string) int {
-	tn := e.c.getTenant(tenant)
+	tn := e.c.getPool(tenant)
 	tn.mu.Lock()
 	defer tn.mu.Unlock()
 	if p := tn.pods[pod]; p != nil {
@@ -175,7 +175,7 @@ func (e *testEnv) podInFlight(tenant, pod string) int {
 }
 
 func (e *testEnv) pendingPlacement(tenant string) bool {
-	tn := e.c.getTenant(tenant)
+	tn := e.c.getPool(tenant)
 	tn.mu.Lock()
 	defer tn.mu.Unlock()
 	return tn.pendingPlacement
@@ -536,7 +536,7 @@ func TestReconcileExcludesFailedPod(t *testing.T) {
 
 	e.c.reconcile(context.Background())
 
-	tn := e.c.getTenant("acme")
+	tn := e.c.getPool("acme")
 	tn.mu.Lock()
 	_, adopted := tn.pods["dead-1"]
 	tn.mu.Unlock()
@@ -575,7 +575,7 @@ func TestScaleDownReplacesFailedCreatingPod(t *testing.T) {
 	waitFor(t, 2*time.Second, "pod create", func() bool { return len(e.pm.createdNames()) >= 1 })
 	podName := e.pm.createdNames()[0]
 
-	tn := e.c.getTenant("acme")
+	tn := e.c.getPool("acme")
 	tn.mu.Lock()
 	p := tn.pods[podName]
 	if p == nil || p.phase != phaseCreating || p.seeded {
@@ -661,7 +661,7 @@ func TestScaleDownReplacesPendingNeverRegisteringPod(t *testing.T) {
 	waitFor(t, 2*time.Second, "pod create", func() bool { return len(e.pm.createdNames()) >= 1 })
 	podName := e.pm.createdNames()[0]
 
-	tn := e.c.getTenant("acme")
+	tn := e.c.getPool("acme")
 	tn.mu.Lock()
 	p := tn.pods[podName]
 	if p == nil || p.phase != phaseCreating || p.seeded {

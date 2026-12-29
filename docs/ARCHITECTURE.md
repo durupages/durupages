@@ -810,6 +810,8 @@ workerd 는 단일 프로세스로 다수 요청을 동시 처리할 수 있으�
 - `MaxConcurrency` 는 **tenant 의 최대 pod 개수**입니다 (실질 최대 동시 처리량은
   `MaxConcurrency × maxConcurrencyPerPod`). 상한 도달 상태에서 queue 가 timeout 나면 429 로 응답됩니다.
 - queueDepth 는 `Queue.Depth()` 로 조회하므로 커스텀 queue 구현에서도 동일하게 동작합니다.
+- 구현에서는 pod 묶음과 그 대기열을 **pool** 이라고 부릅니다(`pkg/controller` 의 `pool`). 지금은 tenant 마다 전용 pool 이 하나씩
+  있고, pool ID(= queue 의 키)는 tenant ID 입니다. lease 의 tenant 는 pool 이 아니라 page 에서 가져옵니다.
 
 ### 6.5 Controller 재시작 시 Reconcile
 
