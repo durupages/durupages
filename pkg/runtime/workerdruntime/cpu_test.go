@@ -6,6 +6,7 @@ package workerdruntime
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -19,14 +20,15 @@ import (
 )
 
 // cpuPage burns CPU in the ways a page can. burn counts instead of watching the
-// clock, which some machines set forward while a test runs. A million rounds take
-// a few milliseconds.
+// clock, which some machines set forward while a test runs. How long a million rounds
+// take differs a lot between machines, from a quarter of a millisecond to several;
+// see burnPath.
 const cpuPage = `
 let served = 0;
 function burn(millions) { let x = 0; for (let i = 0; i < millions * 1e6; i++) x = (x + i) | 0; return x; }
 export default { async fetch(request) {
-  const { pathname } = new URL(request.url);
-  if (pathname === "/burn") burn(50);
+  const { pathname, searchParams } = new URL(request.url);
+  if (pathname === "/burn") burn(Number(searchParams.get("n") || 1));
   if (pathname === "/loop") for (;;);
   if (pathname === "/caught") for (;;) { try { for (;;); } catch {} finally { continue; } }
   if (pathname === "/microtasks") { const again = () => Promise.resolve().then(again); await again(); }
@@ -34,6 +36,23 @@ export default { async fetch(request) {
   if (pathname === "/wait") await scheduler.wait(300);
   return new Response("served " + ++served);
 } };`
+
+// burnPath returns a path that computes for at least that long on this machine. get
+// requests a path.
+func burnPath(t *testing.T, atLeast time.Duration, get func(path string)) string {
+	t.Helper()
+	get("/") // starts the page
+	for n := 50; n < 1e6; n *= 2 {
+		path := fmt.Sprintf("/burn?n=%d", n)
+		start := time.Now()
+		get(path)
+		if time.Since(start) > atLeast {
+			return path
+		}
+	}
+	t.Fatal("the page does not compute")
+	return ""
+}
 
 type cpuTrace struct {
 	Outcome  string  `json:"outcome"`
@@ -119,14 +138,16 @@ func nativeWorkerd(t *testing.T) string {
 
 func TestIntegrationCPUTime(t *testing.T) {
 	get, trace := startCPUPage(t, Options{WorkerdBin: nativeWorkerd(t)})
-	for _, path := range []string{"/burn", "/wait"} {
+	path := burnPath(t, 400*time.Millisecond, func(path string) { get("neighbour", path) })
+	path += "&measured"
+	for _, path := range []string{path, "/wait"} {
 		if status, body := get("busy", path); status != 200 {
 			t.Fatalf("%s: %d %s", path, status, body)
 		}
 	}
-	burn, wait := trace("/burn"), trace("/wait")
-	if burn.CPUTime < 20 || burn.WallTime < burn.CPUTime {
-		t.Errorf("burn: %+v, want tens of milliseconds of CPU", burn)
+	burn, wait := trace(path), trace("/wait")
+	if burn.CPUTime < 100 || burn.WallTime < burn.CPUTime {
+		t.Errorf("burn: %+v, want hundreds of milliseconds of CPU", burn)
 	}
 	if wait.CPUTime <= 0 || wait.CPUTime > burn.CPUTime/4 || wait.WallTime < 200 {
 		t.Errorf("wait: %+v, want a little CPU over about 300 ms", wait)
@@ -172,11 +193,7 @@ func TestIntegrationThreads(t *testing.T) {
 	}
 	// The burn is long enough to be noticed and has to end by itself: the
 	// official binary cannot stop it.
-	page := strings.Replace(cpuPage, "burn(50)", "burn(500)", 1)
-	if page == cpuPage {
-		t.Fatal("cpuPage changed")
-	}
-	dir := writeBundle(t, t.TempDir(), map[string]string{"worker/index.js": page})
+	dir := writeBundle(t, t.TempDir(), map[string]string{"worker/index.js": cpuPage})
 	inst, err := New(Options{WorkerdBin: bin, WorkDir: t.TempDir(), Threads: 4, Stderr: io.Discard}).Launch(context.Background(), runtime.InstanceSpec{
 		AssetsEndpoint: "127.0.0.1:8081", TailEndpoint: "127.0.0.1:8082",
 		Pages: []runtime.PageWorker{{PageID: "busy", BundleDir: dir}, {PageID: "neighbour", BundleDir: dir}},
@@ -185,7 +202,7 @@ func TestIntegrationThreads(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer inst.Close()
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	if err := inst.WaitReady(ctx); err != nil {
 		t.Fatal(err)
@@ -200,9 +217,14 @@ func TestIntegrationThreads(t *testing.T) {
 		}
 		return err
 	}
+	burn := burnPath(t, 1500*time.Millisecond, func(path string) {
+		if err := get("busy", path); err != nil {
+			t.Fatal(err)
+		}
+	})
 	var burnErr error
 	burnt := make(chan struct{})
-	go func() { burnErr = get("busy", "/burn"); close(burnt) }()
+	go func() { burnErr = get("busy", burn); close(burnt) }()
 	time.Sleep(300 * time.Millisecond)
 	for range 10 {
 		if err := get("neighbour", "/"); err != nil {
@@ -228,7 +250,7 @@ func TestIntegrationProbe(t *testing.T) {
 	if bin == "" {
 		t.Skip("DURUPAGES_WORKERD_BIN not set")
 	}
-	dir := writeBundle(t, t.TempDir(), map[string]string{"worker/index.js": strings.Replace(cpuPage, "burn(50)", "burn(1000)", 1)})
+	dir := writeBundle(t, t.TempDir(), map[string]string{"worker/index.js": cpuPage})
 	inst, err := New(Options{WorkerdBin: bin, WorkDir: t.TempDir(), Stderr: io.Discard}).Launch(t.Context(), runtime.InstanceSpec{
 		AssetsEndpoint: "127.0.0.1:8081", TailEndpoint: "127.0.0.1:8082",
 		Pages: []runtime.PageWorker{{PageID: "p", BundleDir: dir}},
@@ -264,11 +286,9 @@ func TestIntegrationProbe(t *testing.T) {
 		}
 		return time.Since(start)
 	}
-	during("/", 1) // the first request also starts the page
-	wait, burn := during("/wait", 50), during("/burn", 1)
-	// How long the burn takes depends a lot on the machine, a quarter of a second
-	// at least.
-	if burn < 50*time.Millisecond || wait > burn/2 {
+	path := burnPath(t, 400*time.Millisecond, func(path string) { during(path, 1) })
+	wait, burn := during("/wait", 50), during(path, 1)
+	if burn < 150*time.Millisecond || wait > burn/2 {
 		t.Errorf("a probe took %v next to waiting requests and %v next to a computing one", wait, burn)
 	}
 }
