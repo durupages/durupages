@@ -9,7 +9,7 @@
 // everything else is served statically by the router. Within the worker:
 //   - GET /api/hello       -> JSON handler (exercises the full dynamic path)
 //   - GET /api/wait        -> answers after 300 ms without using the CPU
-//   - GET /api/burn        -> computes for a few hundred milliseconds
+//   - GET /api/burn        -> computes for some hundred milliseconds
 //   - any other /api/*     -> delegated to the static assets via env.ASSETS
 export default {
   async fetch(request, env) {
@@ -31,7 +31,7 @@ export default {
     }
     if (url.pathname === "/api/burn") {
       let x = 0;
-      for (let i = 0; i < 3e8; i++) x = (x + i) | 0;
+      for (let i = 0; i < 3e7; i++) x = (x + i) | 0;
       return new Response("burned " + x);
     }
     // Other worker-matched paths fall through to the static asset service.

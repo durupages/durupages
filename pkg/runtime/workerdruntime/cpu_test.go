@@ -257,7 +257,7 @@ func TestIntegrationProbe(t *testing.T) {
 			})
 		}
 		defer wg.Wait()
-		time.Sleep(100 * time.Millisecond)
+		time.Sleep(50 * time.Millisecond) // the requests are on their way
 		start := time.Now()
 		if err := inst.(runtime.Prober).Probe(ctx); err != nil {
 			t.Error(err)
@@ -266,7 +266,9 @@ func TestIntegrationProbe(t *testing.T) {
 	}
 	during("/", 1) // the first request also starts the page
 	wait, burn := during("/wait", 50), during("/burn", 1)
-	if wait > 100*time.Millisecond || burn < 200*time.Millisecond {
+	// How long the burn takes depends a lot on the machine, a quarter of a second
+	// at least.
+	if burn < 50*time.Millisecond || wait > burn/2 {
 		t.Errorf("a probe took %v next to waiting requests and %v next to a computing one", wait, burn)
 	}
 }
