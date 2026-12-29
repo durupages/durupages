@@ -9,7 +9,6 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/durupages/durupages/pkg/runtime"
 	"github.com/durupages/durupages/pkg/usage"
 )
 
@@ -68,14 +67,6 @@ func newRedactor(secrets ...map[string]string) *redactor {
 						add(line, key)
 					}
 				}
-			}
-
-			// The page never sees a database Secret as it is stored: workerd hands
-			// out a connection string with another host. Match the password too.
-			if db, ok, err := runtime.ParseDatabaseSecret(key, val); ok && err == nil && len(db.Password) >= minSecretLen {
-				add(db.Password, key)
-				add(url.QueryEscape(db.Password), key)
-				add(strings.TrimPrefix(url.UserPassword("", db.Password).String(), ":"), key)
 			}
 		}
 	}

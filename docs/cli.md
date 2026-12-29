@@ -317,20 +317,6 @@ did not name are untouched. Prefer these for day-to-day changes.
 
 Secret names must be valid worker binding identifiers: `^[A-Za-z_][A-Za-z0-9_]*$`.
 
-A secret named `HYPERDRIVE_<NAME>` is a PostgreSQL URL. The worker does not get it as text
-but as `env.<NAME>`, with the interface of a Cloudflare Hyperdrive binding:
-
-```sh
-duru --page blog secret put HYPERDRIVE_DB   # postgres://user:pass@host:5432/name
-```
-
-```js
-const client = new pg.Client({ connectionString: env.DB.connectionString })
-```
-
-This is the only way a worker reaches a server on a private address. It adds no pooling, and
-the worker NetworkPolicy must allow egress to that server as well.
-
 ### Supplying the value
 
 `secret put` never takes the value as a flag — that would leak it into shell history and

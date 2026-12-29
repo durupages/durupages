@@ -67,14 +67,6 @@ type pageBuild struct {
 	assets  string // assets_<i> external service name
 	page    runtime.PageWorker
 	modules []module
-	dbs     []pageDatabase
-	vars    []binding // text bindings
-}
-
-// pageDatabase is a database binding and the external service it connects to.
-type pageDatabase struct {
-	runtime.Database
-	service string // db_<i>_<j>
 }
 
 // generateConfig renders the workerd config and the generated worker scripts
@@ -97,10 +89,6 @@ func generateConfig(spec runtime.InstanceSpec, port int) (*generated, error) {
 		if len(mods) == 0 {
 			return nil, fmt.Errorf("workerdruntime: page %q: no worker modules found", p.PageID)
 		}
-		dbs, vars, err := pageBindings(p, i)
-		if err != nil {
-			return nil, fmt.Errorf("workerdruntime: page %q: %w", p.PageID, err)
-		}
 		svc := fmt.Sprintf("svc_%d", i)
 		builds[i] = pageBuild{
 			name:    fmt.Sprintf("page_%d", i),
@@ -108,8 +96,6 @@ func generateConfig(spec runtime.InstanceSpec, port int) (*generated, error) {
 			assets:  fmt.Sprintf("assets_%d", i),
 			page:    p,
 			modules: mods,
-			dbs:     dbs,
-			vars:    vars,
 		}
 		routes[p.PageID] = svc
 	}
@@ -161,7 +147,7 @@ func generateConfig(spec runtime.InstanceSpec, port int) (*generated, error) {
 	// external service the tail worker's global outbound points at.
 	svcs = append(svcs, externalService(tailOutbound, tailAddr, ""))
 
-	// one page worker, its databases and one assets external service per page.
+	// one page worker + one assets external service per page.
 	for _, pb := range builds {
 		var s strings.Builder
 		writeServiceOpen(&s, pb.name)
@@ -179,11 +165,7 @@ func generateConfig(spec runtime.InstanceSpec, port int) (*generated, error) {
 			s.WriteString("],\n")
 		}
 		s.WriteString("        bindings = [\n")
-		for _, db := range pb.dbs {
-			fmt.Fprintf(&s, "          ( name = %s, hyperdrive = ( designator = %s, database = %s, user = %s, password = %s, scheme = \"postgres\" ) ),\n",
-				capnpString(db.Binding), capnpString(db.service), capnpString(db.Name), capnpString(db.User), capnpString(db.Password))
-		}
-		for _, kv := range pb.vars {
+		for _, kv := range mergedBindings(pb.page) {
 			fmt.Fprintf(&s, "          ( name = %s, text = %s ),\n", capnpString(kv.key), capnpString(kv.val))
 		}
 		fmt.Fprintf(&s, "          ( name = %s, service = %s )\n", capnpString(assetsBinding), capnpString(pb.assets))
@@ -192,10 +174,6 @@ func generateConfig(spec runtime.InstanceSpec, port int) (*generated, error) {
 		s.WriteString("      )\n")
 		s.WriteString("    )")
 		svcs = append(svcs, s.String())
-
-		for _, db := range pb.dbs {
-			svcs = append(svcs, tcpService(db.service, db.Address))
-		}
 
 		inject := fmt.Sprintf("          injectRequestHeaders = [\n            ( name = %s, value = %s )\n          ]",
 			capnpString(api.HeaderPage), capnpString(pb.page.PageID))
@@ -266,17 +244,6 @@ func externalService(name, addr, extraHTTP string) string {
 	return s.String()
 }
 
-// tcpService renders an `external` service that opens raw TCP connections to
-// addr. workerd refuses private addresses on a page's global outbound, so this
-// is the only way a page reaches a server inside the cluster.
-func tcpService(name, addr string) string {
-	var s strings.Builder
-	writeServiceOpen(&s, name)
-	fmt.Fprintf(&s, "      external = ( address = %s, tcp = () )\n", capnpString(addr))
-	s.WriteString("    )")
-	return s.String()
-}
-
 // endpointURL turns a host:port loopback endpoint into an http:// URL with a
 // trailing slash, suitable for the tail worker's fetch target.
 func endpointURL(hostPort string) string {
@@ -319,35 +286,6 @@ func mergedBindings(p runtime.PageWorker) []binding {
 		out = append(out, binding{key: k, val: merged[k]})
 	}
 	return out
-}
-
-// pageBindings splits the page's Env and Secret into database bindings and text
-// bindings. Two bindings with one name are an error: workerd would silently
-// keep one of them.
-func pageBindings(p runtime.PageWorker, page int) ([]pageDatabase, []binding, error) {
-	var dbs []pageDatabase
-	var vars []binding
-	taken := map[string]bool{assetsBinding: true}
-	for _, kv := range mergedBindings(p) {
-		if _, secret := p.Secret[kv.key]; secret {
-			db, ok, err := runtime.ParseDatabaseSecret(kv.key, kv.val)
-			if err != nil {
-				return nil, nil, err
-			}
-			if ok {
-				dbs = append(dbs, pageDatabase{Database: db, service: fmt.Sprintf("db_%d_%d", page, len(dbs))})
-				continue
-			}
-		}
-		taken[kv.key] = true
-		vars = append(vars, kv)
-	}
-	for _, db := range dbs {
-		if taken[db.Binding] {
-			return nil, nil, fmt.Errorf("secret %q: binding %q already exists", runtime.DatabaseSecretPrefix+db.Binding, db.Binding)
-		}
-	}
-	return dbs, vars, nil
 }
 
 // discoverModules walks workerDir and returns its modules with worker/index.js

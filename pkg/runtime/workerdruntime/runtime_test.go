@@ -8,7 +8,6 @@ import (
 	"bytes"
 	"context"
 	"io"
-	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -318,83 +317,4 @@ export default { fetch(request, env) { console.log("token is", env.TOKEN); retur
 		}
 	}
 	t.Error("console output not found")
-}
-
-// TestIntegrationDatabaseBinding checks, on a real workerd, that a page reaches
-// its database on a private address and nothing else there.
-func TestIntegrationDatabaseBinding(t *testing.T) {
-	bin := os.Getenv("DURUPAGES_WORKERD_BIN")
-	if bin == "" {
-		t.Skip("DURUPAGES_WORKERD_BIN not set")
-	}
-	greeter := func(greeting string) string {
-		ln, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { ln.Close() })
-		go func() {
-			for {
-				c, err := ln.Accept()
-				if err != nil {
-					return
-				}
-				_, _ = c.Write([]byte(greeting))
-				_ = c.Close()
-			}
-		}()
-		return ln.Addr().String()
-	}
-	db, other := greeter("database"), greeter("other")
-
-	dir := writeBundle(t, t.TempDir(), map[string]string{"worker/index.js": `
-import { connect } from "cloudflare:sockets";
-async function read(address) {
-  try {
-    const socket = connect(address);
-    await socket.opened;
-    return await new Response(socket.readable).text();
-  } catch (e) { return "refused"; }
-}
-export default {
-  async fetch(request, env) {
-    const own = new URL(env.DB.connectionString);
-    return Response.json({
-      viaBinding: await read(own.host),
-      direct: await read(env.OTHER),
-      user: own.username, name: own.pathname,
-      hidden: !env.DB.connectionString.includes(env.ADDRESS) && env.HYPERDRIVE_DB === undefined,
-    });
-  }
-};
-`})
-	inst, err := New(Options{WorkerdBin: bin, WorkDir: t.TempDir()}).Launch(context.Background(), runtime.InstanceSpec{
-		AssetsEndpoint: "127.0.0.1:8081", TailEndpoint: "127.0.0.1:8082",
-		Pages: []runtime.PageWorker{{
-			PageID: "blog", BundleDir: dir,
-			Env:    map[string]string{"OTHER": other, "ADDRESS": db},
-			Secret: map[string]string{"HYPERDRIVE_DB": "postgres://app:secret@" + db + "/site"},
-		}},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer inst.Close()
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
-	if err := inst.WaitReady(ctx); err != nil {
-		t.Fatal(err)
-	}
-	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+inst.Endpoint()+"/", nil)
-	req.Header.Set("X-DuruPages-Page", "blog")
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer resp.Body.Close()
-	got, _ := io.ReadAll(resp.Body)
-	want := `{"viaBinding":"database","direct":"refused","user":"app","name":"/site","hidden":true}`
-	if string(got) != want {
-		t.Errorf("got  %s\nwant %s", got, want)
-	}
 }
