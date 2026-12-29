@@ -106,6 +106,10 @@ log "Building //src/workerd/server:workerd"
 JOBS="${DURUPAGES_BUILD_JOBS:-$(( $(nproc) > 8 ? 6 : $(nproc) ))}"
 MEM="${DURUPAGES_BUILD_MEM_MB:-7000}"
 
+# release_linux and strip are what upstream ships its own binaries with. Without
+# them Bazel defaults to an unoptimized fastbuild, which costs about 2 to 4 times
+# the CPU per request, and no test reveals it.
+#
 # workerd pulls in rules_android transitively. Its repository rule reads
 # ANDROID_HOME and, when that points at an SDK with no installed API levels,
 # fails analysis outright with "No Android SDK apis found". We build no Android
@@ -113,6 +117,8 @@ MEM="${DURUPAGES_BUILD_MEM_MB:-7000}"
 # empty stub repo instead. GitHub runners set ANDROID_HOME, so without this the
 # build breaks there even though it succeeds on a machine that has none.
 ( cd "${SRC}" && CC="${CC_BIN}" CXX="${CXX_BIN}" "${BAZEL}" build //src/workerd/server:workerd \
+    --config=release_linux \
+    --strip=always \
     --jobs="${JOBS}" \
     --local_resources=memory="${MEM}" \
     --disk_cache="${DISK_CACHE}" \
