@@ -68,7 +68,7 @@ flowchart LR
 
 - controller / router / hub / worker-shim 은 **신뢰되는 코드**입니다.
 - workerd 안에서 실행되는 page 의 worker 스크립트는 **신뢰할 수 없는 코드**입니다.
-- **격리 단위는 tenant 입니다**: tenant 간에는 pod(프로세스·네트워크·파일시스템)가 분리됩니다.
+- **격리 단위는 tenant 입니다**: tenant 간에는 pod(프로세스·네트워크·파일시스템)가 분리됩니다. 공유 pool 은 예외입니다 (6.7).
   같은 tenant 의 page 들은 동일 신뢰 도메인(같은 소유자)이므로 하나의 workerd 프로세스를 공유하되,
   page 별로 별도 worker(= 별도 V8 isolate)로 실행됩니다.
 - **worker pod 는 Storage 자격증명을 일절 갖지 않습니다.** 번들은 hub 가 pod 별 tenant-scoped 토큰을
@@ -97,6 +97,9 @@ type Tenant struct {
 }
 
 type TenantConfig struct {
+    // 이 tenant 를 처리할 공유 pool (6.7). 비우면 tenant 전용 pod 를 쓰고, 아래 설정은 그때만 적용됩니다.
+    Pool             string
+
     // worker pod 스케일링 (pod 는 tenant 단위이므로 여기서 관리)
     MaxConcurrency   int            // 최대 worker pod 개수 (0 이면 controller 기본값)
     IdleTTL          time.Duration  // 유휴 worker pod 유지 시간
@@ -810,8 +813,10 @@ workerd 는 단일 프로세스로 다수 요청을 동시 처리할 수 있으�
 - `MaxConcurrency` 는 **tenant 의 최대 pod 개수**입니다 (실질 최대 동시 처리량은
   `MaxConcurrency × maxConcurrencyPerPod`). 상한 도달 상태에서 queue 가 timeout 나면 429 로 응답됩니다.
 - queueDepth 는 `Queue.Depth()` 로 조회하므로 커스텀 queue 구현에서도 동일하게 동작합니다.
-- 구현에서는 pod 묶음과 그 대기열을 **pool** 이라고 부릅니다(`pkg/controller` 의 `pool`). 지금은 tenant 마다 전용 pool 이 하나씩
-  있고, pool ID(= queue 의 키)는 tenant ID 입니다. lease 의 tenant 는 pool 이 아니라 page 에서 가져옵니다.
+- pod 묶음과 그 대기열을 **pool** 이라고 부릅니다(`pkg/controller` 의 `pool`). 전용 pool 의 ID(= queue 의 키)는 tenant ID 이고,
+  공유 pool(6.7)은 `pool:<이름>` 입니다. lease 의 tenant 는 pool 이 아니라 page 에서 가져옵니다.
+- 이미 page 를 로드한 pod 를 우선하되, 그 pod 가 `targetConcurrencyPerPod` 에 이르면 우선하지 않습니다. 그러지 않으면 바쁜 page 가
+  한 pod 에 머물러 새로 늘린 pod 가 쓰이지 않습니다.
 
 ### 6.5 Controller 재시작 시 Reconcile
 
@@ -851,6 +856,48 @@ controller 는 상태의 원천을 "k8s 의 실제 pod 목록 + shim 의 자기 
   - page 는 스레드마다 별도의 isolate 로 실행됩니다. 모듈 전역 변수는 스레드끼리 공유되지 않고, 메모리 제한도 스레드별로 적용됩니다.
 - cgroup 등 OS 계층 계측은 사용하지 않습니다.
 
+### 6.7 공유 pool
+
+기본은 tenant 마다 전용 pod 입니다. `TenantConfig.Pool` 에 pool 이름을 적으면 그 pool 의 pod 를 다른 tenant 와 함께
+씁니다. 요청의 대기열과 배정(6.4)은 같고, pod 를 누가 관리하는지가 다릅니다.
+
+| | 전용 (기본) | 공유 pool |
+|---|---|---|
+| pod 생성·삭제 | controller | Kubernetes Deployment |
+| pod 수 | 요청에 따라 0 ~ `MaxConcurrency` | HPA (`minReplicas` 이상) |
+| tenant 간 경계 | pod | 프로세스 |
+| 첫 요청 | pod 생성부터 | workerd 프로세스 기동부터 |
+
+**pod 안에서는 tenant 마다 workerd 프로세스를 따로 띄웁니다.** 로드 집합이 바뀌면 workerd 를 새로 띄워 교체하므로(6.3),
+한 프로세스에 모으면 한 tenant 의 배포가 모두를 다시 시작시키고 그 시간도 tenant 수에 비례해 늘어납니다.
+번들 디렉토리, 로드 집합, Secret redaction 도 tenant 별입니다. 요청이 `TenantIdle`(기본 10분) 동안 없거나 실행 중인 tenant 가
+`MaxTenants`(기본 20)를 넘으면 가장 오래 쉰 프로세스부터 내립니다. 번들은 디스크에 남아 다시 받지 않습니다.
+
+**가입과 이탈**
+
+1. pod 는 자신에게 묶인 ServiceAccount 토큰(audience `durupages-controller`)으로 `Join` 을 호출합니다. controller 는
+   TokenReview 로 pod 와 ServiceAccount 를 확인하고 worker JWT 를 발급합니다. pool 마다 ServiceAccount 가 다릅니다.
+2. `Register` 뒤에 readiness 가 켜집니다. controller 가 재시작하면 다시 등록합니다.
+3. SIGTERM 을 받으면 heartbeat 으로 `draining` 을 알립니다. controller 가 확인할 때까지, 그리고 이미 배정된 요청이 끝날
+   때까지 계속 처리합니다(최대 `DURUPAGES_DRAIN_TIMEOUT`). HPA 축소나 이미지 교체 중에도 요청이 끊기지 않습니다.
+4. 말없이 사라진 pod 는 heartbeat 주기의 3배가 지나면 배정에서 빠집니다.
+
+**권한.** 이 pod 의 worker JWT 에는 tenant 가 없고 `pool` 만 있습니다. 번들과 page 설정(Secret 포함)을 받으려면 **그 page 에 대한
+요청의 lease** 를 함께 제시해야 하며, hub 와 controller 는 lease 에 적힌 것만 내줍니다. pod 가 침해되어도 그 pod 에 배정된
+page 를 넘어서지 못합니다.
+
+**한 tenant 의 독점 방지.** tenant 하나가 pool 에서 동시에 처리·대기할 수 있는 요청 수를 제한합니다(기본 64). 넘으면 바로 429 입니다.
+
+**전용보다 약한 점**
+
+- 같은 pod 의 tenant 들은 같은 OS 사용자로 실행됩니다. workerd 의 sandbox 가 뚫리면 다른 tenant 의 번들 파일까지 읽을 수 있습니다.
+  강한 격리가 필요한 tenant 는 전용으로 두세요.
+- NetworkPolicy 는 pod 단위라 pool 의 모든 tenant 에 같게 적용됩니다. page 별 접속 대상은 `Bindings` 가 제한합니다.
+- pod 의 CPU 와 메모리를 함께 씁니다. page 메모리 제한과 요청 CPU 제한을 켜 두세요(chart 의 기본값은 128MiB, 10초).
+
+존재하지 않는 pool 을 가리키는 tenant 의 요청은 거부합니다. 전용 pod 로 대신 처리하면, pool 을 실수로 지웠을 때 모든 tenant 의
+pod 가 한꺼번에 생기기 때문입니다.
+
 ## 7. 내부 API
 
 내부 통신은 gRPC (proto3, mTLS) 를 사용합니다. hub 의 번들 API 만 HTTP(스트리밍 다운로드에 적합)입니다.
@@ -865,6 +912,7 @@ service RouterService {
 
 // worker(shim) ↔ controller
 service WorkerService {
+  rpc Join(JoinRequest) returns (JoinResponse);                           // 공유 pool 의 pod 가 worker JWT 를 받음 (6.7)
   rpc Register(RegisterRequest) returns (RegisterResponse);               // 기동 보고 (즉시 Ready 대상)
   rpc Heartbeat(stream HeartbeatRequest) returns (stream HeartbeatResponse);
   // HeartbeatRequest:  {state, inFlight, loadedPages}   // loadedPages 는 "page 로드 pod 우선" 배정에 사용
@@ -889,7 +937,8 @@ Authorization: Bearer {worker JWT}   # controller 발급. hub 는 서명 + tenan
   shim 이 controller/hub 인증에 사용합니다.
   - 서명: EdDSA(Ed25519) 권장. controller 가 개인키로 서명, hub 는 공개키로 오프라인 검증
     (hub 가 controller 에 조회할 필요 없음).
-  - claims: `sub`(pod name), `tenant`(tenantId), `iat`, `exp`(단기 만료), `jti`.
+  - claims: `sub`(pod name), `tenant`(tenantId) 또는 `pool`(공유 pool, 6.7), `iat`, `exp`(단기 만료), `jti`.
+    lease 도 같은 키로 서명하지만 worker JWT 로는 받아들이지 않습니다.
   - 권한 범위: 해당 pod 관련 RPC 와 해당 tenant 의 번들 다운로드만 가능.
   - 갱신: 장수명 pod 를 위해 controller 가 heartbeat 응답으로 만료 전 재발급.
 
@@ -901,7 +950,7 @@ worker 에서 동작하는 코드는 신뢰할 수 없으므로 다중 방어선
 
 | 위협 | 방어 |
 |---|---|
-| tenant 간 오염 | **pod 당 단일 tenant 강제** (6.2) — 프로세스·네트워크·파일시스템이 tenant 간 완전 분리. 다른 tenant 로의 pod 재사용 금지 |
+| tenant 간 오염 | **pod 당 단일 tenant 강제** (6.2) — 프로세스·네트워크·파일시스템이 tenant 간 완전 분리. 다른 tenant 로의 pod 재사용 금지. 공유 pool 을 고른 tenant 는 예외로, 프로세스 단위로 분리됩니다 (6.7) |
 | tenant 내 page 간 간섭 | 같은 소유자의 코드이므로 위협 모델상 낮은 우선순위지만, page 별 worker 를 **별도 V8 isolate** 로 실행하고 isolate 별 heap limit 을 적용해 우발적 간섭(메모리 폭주 등)을 완화 |
 | Storage 자격증명 노출 | **worker pod 는 Storage 자격증명을 아예 갖지 않습니다.** 번들은 hub 가 제공하며 Storage 자격증명은 hub/router 에만 존재. pod 가 받는 것은 자기 tenant 로 스코프된 JWT 뿐 |
 | 다른 tenant 번들 접근 | hub 가 JWT 서명(EdDSA) + `jwt.tenant == path.tenantId` 를 검증. JWT 는 단기 만료, pod 단위 발급 (7장) |
@@ -1060,6 +1109,8 @@ type LogSink interface {
 | pod 당 최대 동시 처리 수 (hard cap) | `--max-concurrency-per-pod` | 256 |
 | pod 당 목표 동시성 (scale-up 기준) | `--target-concurrency-per-pod` | 32 |
 | tenant 기본 idle TTL | `--default-idle-ttl` | 60s |
+| 공유 pool 목록 `이름=ServiceAccount,...` (6.7) | `--shared-pools` | - |
+| 공유 pool 에서 tenant 당 동시 요청 수 (처리+대기) | `--shared-pool-max-requests-per-tenant` | 64 |
 | worker 이미지 (shim + workerd) | `--worker-image` | 릴리즈 이미지 |
 | worker namespace | `--worker-namespace` | `durupages-workers` |
 | hub 주소 (shim 에 전파; 스킴 필수) | `--hub-advertise-addr` | - |
@@ -1105,6 +1156,8 @@ worker pod 의 설정은 controller 가 pod 생성 시 env 로 주입합니다 (
 | page 별 메모리 상한 MiB, 스레드별 적용 (6.6) | `DURUPAGES_ISOLATE_HEAP_LIMIT_MB` (controller `--worker-isolate-heap-limit-mb`) | 0 (제한 없음) |
 | 요청당 CPU 시간 상한, 0 = 없음 (6.6) | `DURUPAGES_REQUEST_CPU_LIMIT` (controller `--worker-request-cpu-limit`) | `30s` |
 | 요청을 처리하는 스레드 수 (6.6) | `DURUPAGES_WORKERD_THREADS` (controller `--worker-threads`) | 4 |
+| 공유 pool 이름 (6.7) | `DURUPAGES_POOL` (`DURUPAGES_TENANT_ID` 대신) | - |
+| 공유 pool: 실행 중인 tenant 수 / 유휴 정지 / 종료 대기 | `DURUPAGES_MAX_TENANTS` / `DURUPAGES_TENANT_IDLE` / `DURUPAGES_DRAIN_TIMEOUT` | 20 / `10m` / `1m` |
 | workerd 바이너리 경로 | `DURUPAGES_WORKERD_BIN` | `workerd` |
 | hub 주소 / controller 주소 / worker JWT | `DURUPAGES_HUB_ADDR` 등 | controller 가 자동 주입 |
 

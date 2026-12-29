@@ -1,0 +1,247 @@
+# Copyright 2026 JC-Lab
+# SPDX-License-Identifier: EPL-2.0
+
+{{- /*
+Worker pools that tenants share (TenantConfig.pool). Unlike a tenant's own worker
+pods, which the controller creates, these are ordinary Deployments: an HPA scales
+them, and the pods join the controller by themselves.
+*/}}
+{{- $root := . }}
+{{- $caEnabled := and .Values.tls.enabled (include "durupages.tls.caEnabled" .) }}
+{{- range $name, $values := .Values.sharedPools }}
+{{- $pool := mergeOverwrite (deepCopy $root.Values.sharedPoolDefaults) (default dict $values) }}
+{{- if not (regexMatch "^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?$" $name) }}
+{{- fail (printf "\n\ndurupages: sharedPools: %q is not a valid pool name (lowercase letters, digits and dashes).\n" $name) }}
+{{- end }}
+{{- if and $caEnabled (not $pool.caConfigMap.name) }}
+{{- fail (printf "\n\ndurupages: sharedPools.%s.caConfigMap.name is required with tls.enabled.\nPods of a shared pool read the CA from a ConfigMap in the worker namespace (%s).\nFor publicly trusted certificates set tls.caSecret.systemRoots instead.\n" $name $root.Values.workerNamespace) }}
+{{- end }}
+{{- $fullname := include "durupages.sharedPool.name" (dict "root" $root "pool" $name) }}
+{{- $labels := dict "app.kubernetes.io/name" "durupages-worker-pool" "app.kubernetes.io/instance" $root.Release.Name "durupages.io/pool" $name }}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $fullname }}
+  namespace: {{ $root.Values.workerNamespace }}
+  labels:
+    {{- toYaml $labels | nindent 4 }}
+# The pods get a token for the controller only; see the projected volume below.
+automountServiceAccountToken: false
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $fullname }}
+  namespace: {{ $root.Values.workerNamespace }}
+  labels:
+    {{- toYaml $labels | nindent 4 }}
+spec:
+  # No replicas: the HPA owns the number.
+  selector:
+    matchLabels:
+      {{- toYaml $labels | nindent 6 }}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 25%
+      maxUnavailable: 0
+  template:
+    metadata:
+      labels:
+        {{- toYaml $labels | nindent 8 }}
+        {{- with $pool.podLabels }}{{ toYaml . | nindent 8 }}{{- end }}
+      {{- with $pool.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      serviceAccountName: {{ $fullname }}
+      automountServiceAccountToken: false
+      # Longer than DURUPAGES_DRAIN_TIMEOUT, so that a pod that is removed can
+      # finish its requests and stop its processes.
+      terminationGracePeriodSeconds: {{ add (int $pool.drainTimeoutSeconds) 15 }}
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      {{- with $pool.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $pool.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $pool.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $pool.priorityClassName }}
+      priorityClassName: {{ . }}
+      {{- end }}
+      {{- with $pool.runtimeClassName }}
+      runtimeClassName: {{ . }}
+      {{- end }}
+      containers:
+        - name: durupages-worker
+          image: {{ include "durupages.image" (dict "root" $root "image" $root.Values.worker.image) | quote }}
+          env:
+            - name: DURUPAGES_POOL
+              value: {{ $name | quote }}
+            - name: DURUPAGES_POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: DURUPAGES_CONTROLLER_ADDR
+              value: {{ include "durupages.controllerAddr" $root | quote }}
+            - name: DURUPAGES_HUB_ADDR
+              value: {{ include "durupages.hubBundleAddr" $root | quote }}
+            {{- if $root.Values.logIngest.enabled }}
+            - name: DURUPAGES_HUB_LOG_ADDR
+              value: {{ include "durupages.hubLogAddr" $root | quote }}
+            {{- end }}
+            {{- with (include "durupages.tls.clientEnv" $root) }}
+            {{- . | nindent 12 }}
+            {{- end }}
+            {{- if $caEnabled }}
+            - name: DURUPAGES_CA_CERT_FILE
+              value: /etc/durupages/ca/ca.crt
+            {{- end }}
+            - name: DURUPAGES_WORKERD_THREADS
+              value: {{ $pool.threads | quote }}
+            - name: DURUPAGES_ISOLATE_HEAP_LIMIT_MB
+              value: {{ $pool.isolateHeapLimitMb | quote }}
+            - name: DURUPAGES_REQUEST_CPU_LIMIT
+              value: {{ $pool.requestCpuLimit | quote }}
+            - name: DURUPAGES_MAX_TENANTS
+              value: {{ $pool.maxTenantsPerPod | quote }}
+            - name: DURUPAGES_TENANT_IDLE
+              value: {{ $pool.tenantIdle | quote }}
+            - name: DURUPAGES_DRAIN_TIMEOUT
+              value: {{ printf "%ds" (int $pool.drainTimeoutSeconds) | quote }}
+          ports:
+            - name: http
+              containerPort: 8080
+            - name: health
+              containerPort: 9090
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: health
+            periodSeconds: 2
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: health
+            periodSeconds: 10
+            failureThreshold: 6
+          resources:
+            {{- toYaml $pool.resources | nindent 12 }}
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            seccompProfile:
+              type: RuntimeDefault
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: bundles
+              mountPath: /bundles
+            - name: token
+              mountPath: /var/run/secrets/durupages
+              readOnly: true
+            {{- if $caEnabled }}
+            - name: ca
+              mountPath: /etc/durupages/ca
+              readOnly: true
+            {{- end }}
+      volumes:
+        - name: bundles
+          emptyDir: {}
+        - name: token
+          projected:
+            sources:
+              - serviceAccountToken:
+                  path: token
+                  audience: durupages-controller
+                  expirationSeconds: 3600
+        {{- if $caEnabled }}
+        - name: ca
+          configMap:
+            name: {{ $pool.caConfigMap.name }}
+            items:
+              - key: {{ $pool.caConfigMap.key }}
+                path: ca.crt
+        {{- end }}
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: {{ $fullname }}
+  namespace: {{ $root.Values.workerNamespace }}
+  labels:
+    {{- toYaml $labels | nindent 4 }}
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: {{ $fullname }}
+  minReplicas: {{ $pool.minReplicas }}
+  maxReplicas: {{ $pool.maxReplicas }}
+  metrics:
+    {{- with $pool.targetCPUUtilization }}
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: {{ . }}
+    {{- end }}
+    {{- with $pool.metrics }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ $fullname }}
+  namespace: {{ $root.Values.workerNamespace }}
+  labels:
+    {{- toYaml $labels | nindent 4 }}
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      {{- toYaml $labels | nindent 6 }}
+{{- end }}
+{{- if .Values.sharedPools }}
+---
+# Lets the controller check the service account tokens that pods join with.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ .Release.Namespace }}-{{ include "durupages.fullname" . }}-token-review
+  labels:
+    {{- include "durupages.componentLabels" (dict "root" . "component" "controller") | nindent 4 }}
+rules:
+  - apiGroups: ["authentication.k8s.io"]
+    resources: ["tokenreviews"]
+    verbs: ["create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ .Release.Namespace }}-{{ include "durupages.fullname" . }}-token-review
+  labels:
+    {{- include "durupages.componentLabels" (dict "root" . "component" "controller") | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ .Release.Namespace }}-{{ include "durupages.fullname" . }}-token-review
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "durupages.controllerServiceAccountName" . }}
+    namespace: {{ .Release.Namespace }}
+{{- end }}

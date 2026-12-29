@@ -253,6 +253,20 @@ trafficDistribution: {{ . | quote }}
      fallback for a missing tag.
 
      Empty tag falls back to .Chart.AppVersion, as before. */}}
+{{- define "durupages.sharedPool.name" -}}
+{{- printf "%s-pool-%s" (include "durupages.fullname" .root | trunc 26 | trimSuffix "-") .pool -}}
+{{- end -}}
+
+{{/* sharedPools as the controller takes them: name=serviceAccount,... */}}
+{{- define "durupages.sharedPools.flag" -}}
+{{- $root := . -}}
+{{- $items := list -}}
+{{- range $name, $_ := .Values.sharedPools -}}
+{{- $items = append $items (printf "%s=%s" $name (include "durupages.sharedPool.name" (dict "root" $root "pool" $name))) -}}
+{{- end -}}
+{{- join "," $items -}}
+{{- end -}}
+
 {{- define "durupages.image" -}}
 {{- $image := .image -}}
 {{- with $image.digest -}}

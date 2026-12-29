@@ -162,6 +162,8 @@ services:
       # lives in the environment rather than the command so the TLS overlay can
       # flip it to https -- compose merges environment but replaces command.
       - DURUPAGES_HUB_ADVERTISE_ADDR=http://172.28.0.11:9080
+      # The pool itself is deployed by e2e/run.sh, from the chart.
+      - DURUPAGES_SHARED_POOLS=free=e2e-durupages-pool-free
     volumes:
       - ./e2e/.keys:/keys:ro
       - ./e2e/.kube:/kube:ro

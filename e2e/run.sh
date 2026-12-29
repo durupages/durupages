@@ -212,12 +212,79 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# Scenario 6 (TLS runs only): prove the traffic between components was actually
+# Scenario 6: tenants that share a pool, run by a Deployment and an HPA.
+# ---------------------------------------------------------------------------
+scenario "6. Shared worker pool"
+
+# The chart insists on these even though the pool does not use them.
+pool_values=(--set workerJwt.existingSecret=unused --set postgres.existingSecret=unused --set s3.existingSecret=unused --set s3.bucket=unused
+  --set sharedPools.free.minReplicas=2 --set workerNamespace="${WORKER_NS}"
+  --set sharedPoolDefaults.resources.requests.cpu=50m --set sharedPoolDefaults.resources.requests.memory=64Mi
+  --set worker.image.repository="${WORKER_IMAGE%:*}" --set worker.image.tag="${WORKER_IMAGE##*:}"
+  --set controller.advertiseAddr="${CONTROLLER_IP}:9440" --set hub.advertiseAddr="http://${HUB_IP}:9080")
+if [[ "${E2E_TLS}" == "1" ]]; then
+  k3s_kubectl create configmap durupages-ca -n "${WORKER_NS}" --from-file=ca.crt=/dev/stdin --dry-run=client -o yaml < "${CERTS_DIR}/ca.crt" | k3s_kubectl apply -f - >/dev/null
+  pool_values+=(--set tls.enabled=true --set tls.controller.existingSecret=unused --set tls.hub.existingSecret=unused --set tls.caSecret.name=unused --set hub.advertiseAddr="https://${HUB_IP}:9080"
+    --set sharedPools.free.caConfigMap.name=durupages-ca)
+fi
+POOL_LABEL="durupages.io/pool=free"
+if helm template e2e "${REPO_ROOT}/deploy/chart/durupages" -s templates/shared-pools.yaml "${pool_values[@]}" | k3s_kubectl apply -f - >/dev/null &&
+  k3s_kubectl wait -n "${WORKER_NS}" --for=jsonpath='{.status.readyReplicas}'=2 deployment/e2e-durupages-pool-free --timeout=120s >/dev/null; then
+  c_pass "pool deployed; the HPA brought it to 2 pods, which joined the controller"
+else
+  c_fail "the pool did not become ready"
+  k3s_kubectl describe hpa,deployment -n "${WORKER_NS}" 2>&1 | tail -40
+  dump_diagnostics
+fi
+
+for t in shared-a shared-b; do
+  duru_deploy --dir "${FIXTURES}/worker-site" --tenant "${t}" --page "${t}" || c_fail "deploy ${t}"
+done
+docker exec -i durupages-postgres psql -q -U duru duru <<< "UPDATE tenants SET config = '{\"pool\": \"free\"}' WHERE id LIKE 'shared-%';"
+for t in shared-a shared-b; do
+  curl_get_worker "${t}.${PAGES_DOMAIN}" "/api/hello"
+  if [[ "${CODE}" == "200" ]]; then c_pass "${t} answers from the pool (${TIME}s, first request)"; else
+    c_fail "${t} -> got ${CODE}, body: $(head -c200 "${BODY}")"; dump_diagnostics; fi
+done
+own_pods="$(k3s_kubectl get pods -n "${WORKER_NS}" -l 'durupages.io/tenant-id in (shared-a,shared-b)' -o name)"
+running=0
+for p in $(k3s_kubectl get pods -n "${WORKER_NS}" -l "${POOL_LABEL}" -o jsonpath='{.items[*].metadata.name}'); do
+  n="$(k3s_kubectl get --raw "/api/v1/namespaces/${WORKER_NS}/pods/${p}:9090/proxy/metrics" | sed -n 's/^durupages_worker_tenants_running //p')"
+  running=$((running + n))
+done
+if [[ -z "${own_pods}" && "${running}" == "2" ]]; then
+  c_pass "no pods of their own; one process per tenant in the pool"
+else
+  c_fail "own pods: '${own_pods}', processes in the pool: ${running}, want none and 2"
+fi
+
+# Replace every pod while requests keep coming.
+statuses="$(mktemp)"
+(while [[ -e "${statuses}" && ! -e "${statuses}.stop" ]]; do
+  for t in shared-a shared-b; do
+    curl -s --max-time 30 -o /dev/null -w '%{http_code}\n' -H "Host: ${t}.${PAGES_DOMAIN}" "${ROUTER_URL}/api/hello" >> "${statuses}"
+  done
+done) & traffic=$!
+before="$(k3s_kubectl get pods -n "${WORKER_NS}" -l "${POOL_LABEL}" -o name | sort)"
+k3s_kubectl rollout restart -n "${WORKER_NS}" deployment/e2e-durupages-pool-free >/dev/null
+k3s_kubectl rollout status -n "${WORKER_NS}" deployment/e2e-durupages-pool-free --timeout=120s >/dev/null || c_fail "rollout did not finish"
+for p in ${before}; do k3s_kubectl wait -n "${WORKER_NS}" --for=delete "${p}" --timeout=90s >/dev/null 2>&1; done
+sleep 1; touch "${statuses}.stop"; wait "${traffic}"
+total="$(wc -l < "${statuses}")"; failed="$(grep -vc '^200$' "${statuses}")"
+if [[ "${total}" -gt 50 && "${failed}" == "0" ]]; then
+  c_pass "all pods replaced under traffic: ${total} requests, none failed"
+else
+  c_fail "replacing the pods: ${failed} of ${total} requests failed ($(grep -v '^200$' "${statuses}" | sort | uniq -c | tr '\n' ' '))"
+  dump_diagnostics
+fi
+
+# ---------------------------------------------------------------------------
+# Scenario 7 (TLS runs only): prove the traffic between components was actually
 # encrypted. Without this the TLS run could pass while silently falling back to
 # plaintext, which is precisely the failure mode it exists to catch.
 # ---------------------------------------------------------------------------
 if [[ "${E2E_TLS}" == "1" ]]; then
-  scenario "6. TLS actually in use between components"
+  scenario "7. TLS actually in use between components"
 
   if docker logs durupages-hub 2>&1 | grep -qE '"msg":"bundle HTTP listening".*"tls":true'; then
     c_pass "hub bundle listener served TLS"

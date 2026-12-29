@@ -201,6 +201,7 @@ duru --tenant acme tenant set \
 
 | Flag | Field | Meaning |
 |---|---|---|
+| `--pool` | `pool` | Shared worker pool that serves the tenant; empty for Pods of its own |
 | `--max-concurrency` | `maxConcurrency` | Max worker Pods for the tenant |
 | `--idle-ttl` | `idleTTL` | Idle time before a Pod is scaled down |
 | `--cpu-limit`, `--mem-limit` | `workerCPULimit`, `workerMemLimit` | Worker Pod resource limits |
@@ -223,6 +224,19 @@ Tenant JSON:
 ```
 
 Durations are Go duration strings (`"30s"`, `"1h30m"`), never bare numbers.
+
+### Shared pools
+
+By default a tenant gets worker Pods of its own. A tenant in a shared pool is served by
+Pods that others use too, each tenant in a process of its own:
+
+```sh
+duru --tenant acme tenant set --pool free
+duru --tenant acme tenant set --pool ""      # back to its own Pods
+```
+
+The pool has to exist on the controller (`sharedPools` in the Helm chart). The other
+settings above apply only to a tenant's own Pods.
 
 ---
 
