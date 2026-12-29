@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: EPL-2.0
 
 // Package runtime defines the Runtime extension point: the JS worker engine
-// running inside a worker pod. The default implementation is durupages-workerd
+// running inside a worker pod. The default implementation is workerd
 // (package workerdruntime); the shim performs lazy loading, graceful swap and
 // LRU eviction on top of this interface only, so a different runtime can be
 // substituted by implementing it.

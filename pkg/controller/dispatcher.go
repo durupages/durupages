@@ -9,6 +9,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"log/slog"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -475,6 +476,15 @@ func (c *Controller) buildPodSpec(tenantObj *provider.Tenant, tenantID, name str
 	}
 	if c.opts.BundleSweepInterval != "" {
 		env["DURUPAGES_BUNDLE_SWEEP_INTERVAL"] = c.opts.BundleSweepInterval
+	}
+	if c.opts.IsolateHeapLimitMB > 0 {
+		env["DURUPAGES_ISOLATE_HEAP_LIMIT_MB"] = strconv.Itoa(c.opts.IsolateHeapLimitMB)
+	}
+	if c.opts.RequestCPULimit != "" {
+		env["DURUPAGES_REQUEST_CPU_LIMIT"] = c.opts.RequestCPULimit
+	}
+	if c.opts.WorkerdThreads != "" {
+		env["DURUPAGES_WORKERD_THREADS"] = c.opts.WorkerdThreads
 	}
 	// TLS trust for the endpoints above. This can fail (unreadable CA file), and
 	// the failure has to stop pod creation: with TLS on, a pod that starts

@@ -41,13 +41,18 @@ jobs:
       - name: go build
         run: go build ./...
 
+      - name: Fetch workerd
+        # The release the worker image ships, for the tests that need a real one.
+        run: |
+          docker build --target workerd-fetch -t workerd-fetch .
+          docker run --rm -v "$RUNNER_TEMP:/out" workerd-fetch cp /usr/local/bin/workerd /out/
+          echo "DURUPAGES_WORKERD_BIN=$RUNNER_TEMP/workerd" >> "$GITHUB_ENV"
+
       - name: go test (race)
         run: go test -race ./...
 
   # Full integration stack (k3s + PostgreSQL + MinIO + controller/router/hub/
-  # worker) via docker-compose. The worker image uses the official workerd
-  # release pinned in native/durupages-workerd/WORKERD_VERSION, not "latest",
-  # so the run is reproducible (see scripts/e2e-up.sh).
+  # worker) via docker-compose, with the workerd release pinned in the Dockerfile.
   e2e:
     name: e2e (k3s + postgres + minio)
     runs-on: ubuntu-latest

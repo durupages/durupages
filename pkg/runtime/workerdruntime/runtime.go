@@ -2,10 +2,9 @@
 // SPDX-License-Identifier: EPL-2.0
 
 // Package workerdruntime is the default runtime.Runtime implementation: it
-// drives a workerd-family binary (durupages-workerd, or a stock workerd in
-// development). For each load set it generates a config.capnp plus a trusted
-// entry dispatcher and tail worker, then spawns `workerd serve config.capnp`
-// with a cleared environment and, optionally, a dropped uid/gid.
+// drives a workerd binary. For each load set it generates a config.capnp plus a
+// trusted entry dispatcher and tail worker, then spawns `workerd serve
+// config.capnp` with a cleared environment and, optionally, a dropped uid/gid.
 //
 // This package deliberately does NOT implement runtime.MetricsSource: workerd
 // does not push per-request traces to the runtime. Instead the generated tail
@@ -25,6 +24,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"sync"
 	"syscall"
 	"time"
@@ -42,6 +42,12 @@ const maxOutputLine = 1 << 20
 // It is a package variable so tests can shorten it.
 var killGrace = 5 * time.Second
 
+// MaxHeapLimitMB is the largest Options.HeapLimitMB workerd accepts.
+const MaxHeapLimitMB = 3584
+
+// MaxThreads is the largest Options.Threads workerd accepts.
+const MaxThreads = 256
+
 // Options configures a Runtime.
 type Options struct {
 	// WorkerdBin is the workerd binary path. When empty it falls back to the
@@ -55,6 +61,19 @@ type Options struct {
 	// retries at the same uid and logs a warning.
 	DropToUID int
 	DropToGID int
+	// HeapLimitMB caps the memory of each page's isolate (one per thread),
+	// counting ArrayBuffers and Wasm. Requests that exceed it fail and the page
+	// starts over, while the other pages keep running. 0 means no cap: V8 then
+	// aborts the whole process when it runs out. At most MaxHeapLimitMB.
+	HeapLimitMB int
+	// CPULimit caps the CPU time a request may spend in JavaScript. A request
+	// that exceeds it is stopped, even in an endless loop, and fails. 0 means no
+	// cap. Only durupages-workerd enforces it; the official binary ignores it.
+	CPULimit time.Duration
+	// Threads is how many threads serve requests (default 1). A page that keeps
+	// one busy then no longer stops the others. Every thread has its own copy of
+	// each page, with its own memory (HeapLimitMB) and module state.
+	Threads int
 	// Stderr receives workerd's stdout/stderr, line-prefixed with "[workerd]".
 	// Defaults to os.Stderr.
 	Stderr io.Writer
@@ -66,6 +85,9 @@ type Runtime struct {
 	dir    string
 	uid    int
 	gid    int
+	heapMB int
+	args   []string // for workerd
+	env    []string
 	stderr io.Writer
 }
 
@@ -83,11 +105,26 @@ func New(opts Options) *Runtime {
 	if stderr == nil {
 		stderr = os.Stderr
 	}
+	args := []string{"serve"}
+	if opts.Threads > 1 {
+		// Without --loops workerd picks a number from the container's limits, and
+		// that is one thread for a small worker pod.
+		args = append(args, "--multithreaded", "--loops="+strconv.Itoa(opts.Threads))
+	}
+	// Cleared environment: only a minimal PATH so the binary and its loader
+	// resolve. No inherited env reaches the untrusted worker process.
+	env := []string{"PATH=" + minimalPath()}
+	if opts.CPULimit > 0 {
+		env = append(env, fmt.Sprintf("DURUPAGES_CPU_LIMIT_MS=%d", max(opts.CPULimit.Milliseconds(), 1)))
+	}
 	return &Runtime{
+		args:   append(args, "config.capnp"),
+		env:    env,
 		bin:    bin,
 		dir:    opts.WorkDir,
 		uid:    opts.DropToUID,
 		gid:    opts.DropToGID,
+		heapMB: opts.HeapLimitMB,
 		stderr: stderr,
 	}
 }
@@ -110,7 +147,7 @@ func (r *Runtime) Launch(ctx context.Context, spec runtime.InstanceSpec) (runtim
 		return nil, fmt.Errorf("workerdruntime: instance dir: %w", err)
 	}
 
-	gen, err := generateConfig(spec, port)
+	gen, err := generateConfig(spec, port, r.heapMB)
 	if err != nil {
 		_ = os.RemoveAll(dir)
 		return nil, err
@@ -152,11 +189,9 @@ func (r *Runtime) Launch(ctx context.Context, spec runtime.InstanceSpec) (runtim
 // start spawns workerd for inst, wiring output capture and the optional uid/gid
 // drop with an automatic EPERM fallback.
 func (r *Runtime) start(inst *instance, redact func(string) string) error {
-	cmd := exec.Command(r.bin, "serve", "config.capnp")
+	cmd := exec.Command(r.bin, r.args...)
 	cmd.Dir = inst.dir
-	// Cleared environment: only a minimal PATH so the binary and its loader
-	// resolve. No inherited env reaches the untrusted worker process.
-	cmd.Env = []string{"PATH=" + minimalPath()}
+	cmd.Env = r.env
 
 	if r.uid > 0 || r.gid > 0 {
 		cmd.SysProcAttr = &syscall.SysProcAttr{
@@ -180,9 +215,9 @@ func (r *Runtime) start(inst *instance, redact func(string) string) error {
 			fmt.Fprintf(r.stderr, "[workerd] warning: cannot drop to uid %d (EPERM); running at current uid\n", r.uid)
 			cmd.SysProcAttr = nil
 			// StdoutPipe/StderrPipe are single-use; rebuild the command.
-			cmd = exec.Command(r.bin, "serve", "config.capnp")
+			cmd = exec.Command(r.bin, r.args...)
 			cmd.Dir = inst.dir
-			cmd.Env = []string{"PATH=" + minimalPath()}
+			cmd.Env = r.env
 			if stdout, err = cmd.StdoutPipe(); err != nil {
 				return err
 			}

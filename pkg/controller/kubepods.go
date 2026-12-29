@@ -40,7 +40,7 @@ type KubePodsOptions struct {
 	Client kubernetes.Interface
 	// Namespace is where worker pods are created (required).
 	Namespace string
-	// Image is the worker container image (shim + durupages-workerd) (required).
+	// Image is the worker container image (shim + workerd) (required).
 	Image string
 	// ServiceAccountName is the unprivileged worker service account.
 	ServiceAccountName string

@@ -494,3 +494,64 @@ export default {
 		t.Errorf("got  %s\nwant %s", got, want)
 	}
 }
+
+// TestIntegrationHeapLimit checks, on a real workerd, that a page that runs out
+// of memory fails alone, whether it fills the JavaScript heap or ArrayBuffers.
+func TestIntegrationHeapLimit(t *testing.T) {
+	bin := os.Getenv("DURUPAGES_WORKERD_BIN")
+	if bin == "" {
+		t.Skip("DURUPAGES_WORKERD_BIN not set")
+	}
+	page := func(id, js string) runtime.PageWorker {
+		return runtime.PageWorker{PageID: id, BundleDir: writeBundle(t, t.TempDir(), map[string]string{"worker/index.js": js})}
+	}
+	inst, err := New(Options{WorkerdBin: bin, WorkDir: t.TempDir(), HeapLimitMB: 64, Stderr: io.Discard}).Launch(context.Background(), runtime.InstanceSpec{
+		AssetsEndpoint: "127.0.0.1:8081", TailEndpoint: "127.0.0.1:8082",
+		Pages: []runtime.PageWorker{
+			page("greedy", `
+const kept = [];
+export default { async fetch(request) {
+  const { pathname } = new URL(request.url);
+  if (pathname === "/objects") for (let i = 0; i < 5e6; i++) kept.push({ i });
+  if (pathname === "/buffers") for (let i = 0; i < 20; i++) { kept.push(new Uint8Array(16 << 20).fill(1)); await scheduler.wait(1); }
+  return new Response("kept " + kept.length);
+} };`),
+			page("neighbour", `
+let served = 0;
+export default { fetch() { return new Response("served " + ++served); } };`),
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer inst.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	if err := inst.WaitReady(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for _, step := range []struct {
+		page, path string
+		status     int
+		body       string // checked when status is 200
+	}{
+		{"neighbour", "/", 200, "served 1"},
+		{"greedy", "/objects", 500, ""},
+		{"greedy", "/", 200, "kept 0"},
+		{"greedy", "/buffers", 500, ""},
+		{"greedy", "/", 200, "kept 0"},
+		{"neighbour", "/", 200, "served 2"}, // same isolate as before
+	} {
+		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+inst.Endpoint()+step.path, nil)
+		req.Header.Set("X-DuruPages-Page", step.page)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("%s%s: %v", step.page, step.path, err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != step.status || (step.status == 200 && string(body) != step.body) {
+			t.Errorf("%s%s: got %d %q, want %d %q", step.page, step.path, resp.StatusCode, body, step.status, step.body)
+		}
+	}
+}

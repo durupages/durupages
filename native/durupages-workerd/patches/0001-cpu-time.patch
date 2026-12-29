@@ -1,0 +1,504 @@
+diff --git a/src/workerd/api/trace.c++ b/src/workerd/api/trace.c++
+index 2190daf..56af22f 100644
+--- a/src/workerd/api/trace.c++
++++ b/src/workerd/api/trace.c++
+@@ -232,8 +232,8 @@ TraceItem::TraceItem(jsg::Lock& js, const Trace& trace)
+       durableObjectId(trace.durableObjectId.clone()),
+       executionModel(kj::str(trace.executionModel)),
+       outcome(kj::str(trace.outcome)),
+-      cpuTime(trace.cpuTime / kj::MILLISECONDS),
+-      wallTime(trace.wallTime / kj::MILLISECONDS),
++      cpuTime(trace.cpuTime / kj::NANOSECONDS / 1e6),
++      wallTime(trace.wallTime / kj::NANOSECONDS / 1e6),
+       truncated(trace.truncated) {}
+ 
+ kj::Maybe<TraceItem::EventInfo> TraceItem::getEvent(jsg::Lock& js) {
+@@ -348,11 +348,11 @@ bool TraceItem::getTruncated() {
+   return truncated;
+ }
+ 
+-uint TraceItem::getCpuTime() {
++double TraceItem::getCpuTime() {
+   return cpuTime;
+ }
+ 
+-uint TraceItem::getWallTime() {
++double TraceItem::getWallTime() {
+   return wallTime;
+ }
+ 
+@@ -707,7 +707,7 @@ jsg::Optional<kj::StringPtr> TraceException::getStack(jsg::Lock& js) {
+   return stack;
+ }
+ 
+-TraceMetrics::TraceMetrics(uint cpuTime, uint wallTime): cpuTime(cpuTime), wallTime(wallTime) {}
++TraceMetrics::TraceMetrics(double cpuTime, double wallTime): cpuTime(cpuTime), wallTime(wallTime) {}
+ 
+ jsg::Ref<TraceMetrics> UnsafeTraceMetrics::fromTrace(jsg::Lock& js, jsg::Ref<TraceItem> item) {
+   return js.alloc<TraceMetrics>(item->getCpuTime(), item->getWallTime());
+diff --git a/src/workerd/api/trace.h b/src/workerd/api/trace.h
+index 012aa74..1981861 100644
+--- a/src/workerd/api/trace.h
++++ b/src/workerd/api/trace.h
+@@ -130,8 +130,8 @@ class TraceItem final: public jsg::Object {
+   kj::StringPtr getExecutionModel();
+   kj::StringPtr getOutcome();
+ 
+-  uint getCpuTime();
+-  uint getWallTime();
++  double getCpuTime();
++  double getWallTime();
+   bool getTruncated();
+ 
+   JSG_RESOURCE_TYPE(TraceItem, CompatibilityFlags::Reader flags) {
+@@ -173,8 +173,8 @@ class TraceItem final: public jsg::Object {
+   kj::Maybe<kj::String> durableObjectId;
+   kj::String executionModel;
+   kj::String outcome;
+-  uint cpuTime;
+-  uint wallTime;
++  double cpuTime;
++  double wallTime;
+   bool truncated;
+ 
+   void visitForGc(jsg::GcVisitor& visitor) {
+@@ -745,12 +745,12 @@ class TraceException final: public jsg::Object {
+ 
+ class TraceMetrics final: public jsg::Object {
+  public:
+-  explicit TraceMetrics(uint cpuTime, uint wallTime);
++  explicit TraceMetrics(double cpuTime, double wallTime);
+ 
+-  uint getCPUTime() {
++  double getCPUTime() {
+     return cpuTime;
+   };
+-  uint getWallTime() {
++  double getWallTime() {
+     return wallTime;
+   };
+ 
+@@ -762,8 +762,8 @@ class TraceMetrics final: public jsg::Object {
+   }
+ 
+  private:
+-  uint cpuTime;
+-  uint wallTime;
++  double cpuTime;
++  double wallTime;
+ };
+ 
+ class UnsafeTraceMetrics final: public jsg::Object {
+diff --git a/src/workerd/server/factory/BUILD.bazel b/src/workerd/server/factory/BUILD.bazel
+index 0a93edb..6613a23 100644
+--- a/src/workerd/server/factory/BUILD.bazel
++++ b/src/workerd/server/factory/BUILD.bazel
+@@ -24,10 +24,22 @@ wd_cc_library(
+ 
+ # The policy objects of a single-tenant runtime: optional memory limits, and the clock JavaScript
+ # sees. Shared by the factory and `workerd repl`.
++wd_cc_library(
++    name = "duru-cpu",
++    srcs = ["duru-cpu.c++"],
++    hdrs = ["duru-cpu.h"],
++    deps = [
++        "@capnp-cpp//src/kj",
++        "@workerd-v8//:v8",
++    ],
++)
++
+ wd_cc_library(
+     name = "single-tenant-policy",
+     hdrs = ["single-tenant-policy.h"],
+     deps = [
++        ":duru-cpu",
++        "//src/workerd/util:exception",
+         "//src/workerd/io",
+         "@capnp-cpp//src/kj",
+     ],
+diff --git a/src/workerd/server/factory/duru-cpu.c++ b/src/workerd/server/factory/duru-cpu.c++
+new file mode 100644
+index 0000000..a0f5794
+--- /dev/null
++++ b/src/workerd/server/factory/duru-cpu.c++
+@@ -0,0 +1,153 @@
++// Copyright 2026 JC-Lab
++// SPDX-License-Identifier: EPL-2.0
++
++#include "duru-cpu.h"
++
++#include <pthread.h>
++#include <signal.h>
++#include <time.h>
++
++#include <kj/debug.h>
++
++#include <algorithm>
++#include <cstdlib>
++#include <limits>
++#include <thread>
++#include <vector>
++
++namespace workerd::duru {
++namespace {
++
++int64_t readClock(clockid_t clock) {
++  timespec now{};
++  return clock_gettime(clock, &now) == 0 ? now.tv_sec * 1'000'000'000ll + now.tv_nsec : 0;
++}
++
++// One thread for the process. It sleeps until the earliest moment at which a
++// script could reach its deadline, which is when it would if it kept the CPU all
++// the time, and looks again. So it costs a wake-up about once per limit, not per
++// request.
++class Watchdog {
++ public:
++  static Watchdog& get() {
++    static auto* instance = new Watchdog();  // never destroyed: threads may outlive main()
++    return *instance;
++  }
++
++  void add(CpuScope::Watch& watch) {
++    auto due = readClock(CLOCK_MONOTONIC) + left(watch);
++    pthread_mutex_lock(&mutex);
++    watches.push_back(&watch);
++    if (due < wakeAt) {
++      wakeAt = due;
++      pthread_cond_signal(&changed);
++    }
++    pthread_mutex_unlock(&mutex);
++  }
++
++  void remove(CpuScope::Watch& watch) {
++    pthread_mutex_lock(&mutex);
++    std::erase(watches, &watch);
++    pthread_mutex_unlock(&mutex);
++  }
++
++ private:
++  // A script can go on after a termination, for example in the next microtask.
++  static constexpr int64_t REPEAT = 10'000'000;
++  static constexpr int64_t NEVER = std::numeric_limits<int64_t>::max();
++
++  Watchdog() {
++    // Not std::condition_variable: built for an older glibc, it waits on the wall
++    // clock, and oversleeps when that is set back.
++    pthread_condattr_t attr;
++    pthread_condattr_init(&attr);
++    KJ_REQUIRE(pthread_condattr_setclock(&attr, CLOCK_MONOTONIC) == 0);
++    pthread_cond_init(&changed, &attr);
++    pthread_condattr_destroy(&attr);
++    // Leave signals such as SIGTERM to the threads that expect them.
++    sigset_t all, old;
++    sigfillset(&all);
++    pthread_sigmask(SIG_SETMASK, &all, &old);
++    std::thread([this] { run(); }).detach();
++    pthread_sigmask(SIG_SETMASK, &old, nullptr);
++  }
++
++  static int64_t left(const CpuScope::Watch& watch) {
++    return std::max<int64_t>(watch.deadline - readClock(watch.clock), 0);
++  }
++
++  [[noreturn]] void run() {
++    pthread_mutex_lock(&mutex);
++    for (;;) {
++      if (wakeAt == NEVER) {
++        pthread_cond_wait(&changed, &mutex);
++      } else {
++        timespec until{.tv_sec = static_cast<time_t>(wakeAt / 1'000'000'000),
++          .tv_nsec = static_cast<long>(wakeAt % 1'000'000'000)};
++        pthread_cond_timedwait(&changed, &mutex, &until);
++      }
++      auto now = readClock(CLOCK_MONOTONIC);
++      if (now < wakeAt) continue;
++      wakeAt = NEVER;
++      // The mutex keeps every watched isolate and thread alive: a scope removes
++      // its watch before it ends.
++      for (auto* watch: watches) {
++        if (left(*watch) == 0) {
++          watch->fired = true;
++          watch->deadline = readClock(watch->clock) + REPEAT;
++          watch->isolate->TerminateExecution();
++        }
++        // Not below a millisecond: a script close to its deadline can be waiting
++        // for the CPU, and looking all the time would only keep it from it.
++        wakeAt = std::min(wakeAt, now + std::max<int64_t>(left(*watch), 1'000'000));
++      }
++    }
++  }
++
++  pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
++  pthread_cond_t changed;
++  std::vector<CpuScope::Watch*> watches;
++  int64_t wakeAt = NEVER;  // on the monotonic clock
++};
++
++}  // namespace
++
++kj::Maybe<kj::Duration> cpuLimit() {
++  static const int64_t ms = [] {
++    const char* text = getenv("DURUPAGES_CPU_LIMIT_MS");
++    return text == nullptr ? 0 : strtoll(text, nullptr, 10);
++  }();
++  if (ms <= 0) return kj::none;
++  return ms * kj::MILLISECONDS;
++}
++
++CpuScope::CpuScope(v8::Isolate* isolate, kj::Duration& used)
++    : used(used),
++      start(readClock(CLOCK_THREAD_CPUTIME_ID)) {
++  KJ_IF_SOME(limit, cpuLimit()) {
++    clockid_t clock;
++    KJ_REQUIRE(pthread_getcpuclockid(pthread_self(), &clock) == 0);
++    auto& w = watch.emplace(Watch{
++      .isolate = isolate,
++      .clock = clock,
++      .deadline = start + (limit - used) / kj::NANOSECONDS,
++    });
++    if (used >= limit) {
++      w.fired = true;
++      isolate->TerminateExecution();
++    }
++    Watchdog::get().add(w);
++  }
++}
++
++CpuScope::~CpuScope() noexcept {
++  used += (readClock(CLOCK_THREAD_CPUTIME_ID) - start) * kj::NANOSECONDS;
++  KJ_IF_SOME(w, watch) {
++    Watchdog::get().remove(w);
++    // The isolate goes on to serve other requests. Without this, a termination
++    // that came too late to stop this script would stop the next one.
++    if (w.fired) w.isolate->CancelTerminateExecution();
++  }
++}
++
++}  // namespace workerd::duru
+diff --git a/src/workerd/server/factory/duru-cpu.h b/src/workerd/server/factory/duru-cpu.h
+new file mode 100644
+index 0000000..d9d041a
+--- /dev/null
++++ b/src/workerd/server/factory/duru-cpu.h
+@@ -0,0 +1,49 @@
++// Copyright 2026 JC-Lab
++// SPDX-License-Identifier: EPL-2.0
++
++#pragma once
++
++// DuruPages: measures the CPU time each request spends in JavaScript and stops
++// requests that exceed a limit. workerd has the hooks (LimitEnforcer) but its
++// open source server leaves them empty.
++
++#include <v8-isolate.h>
++
++#include <kj/refcount.h>
++#include <kj/time.h>
++
++namespace workerd::duru {
++
++// What a request has used. The limit enforcer adds to it; the request observer
++// reports it when the request ends.
++struct RequestCpu: public kj::Refcounted {
++  kj::Duration used = 0 * kj::NANOSECONDS;
++};
++
++// DURUPAGES_CPU_LIMIT_MS, or none when it is unset or 0.
++kj::Maybe<kj::Duration> cpuLimit();
++
++// Covers one stretch of JavaScript, while the isolate lock is held. Adds the
++// thread's CPU time to `used`. When that passes the limit, V8 stops the script
++// with an uncatchable termination, even inside an endless loop.
++class CpuScope {
++ public:
++  CpuScope(v8::Isolate* isolate, kj::Duration& used);
++  ~CpuScope() noexcept;
++  KJ_DISALLOW_COPY_AND_MOVE(CpuScope);
++
++  // One watched stretch; see the watchdog in duru-cpu.c++.
++  struct Watch {
++    v8::Isolate* isolate;
++    clockid_t clock;    // CPU clock of the thread that runs the script
++    int64_t deadline;   // on that clock, in nanoseconds
++    bool fired = false;
++  };
++
++ private:
++  kj::Duration& used;
++  int64_t start;
++  kj::Maybe<Watch> watch;
++};
++
++}  // namespace workerd::duru
+diff --git a/src/workerd/server/factory/single-tenant-policy.h b/src/workerd/server/factory/single-tenant-policy.h
+index e4ca227..ec916e3 100644
+--- a/src/workerd/server/factory/single-tenant-policy.h
++++ b/src/workerd/server/factory/single-tenant-policy.h
+@@ -13,6 +13,8 @@
+ #include <workerd/io/io-context.h>
+ #include <workerd/io/limit-enforcer.h>
+ #include <workerd/io/tracked-wasm-instance.h>
++#include <workerd/server/factory/duru-cpu.h>
++#include <workerd/util/exception.h>
+ 
+ #include <kj/async.h>
+ #include <kj/debug.h>
+@@ -252,15 +254,17 @@ class SingleTenantIsolateLimitEnforcer final: public IsolateLimitEnforcer {
+ class SingleTenantLimitEnforcer final: public LimitEnforcer {
+  public:
+   SingleTenantLimitEnforcer(
+-      const Worker::Isolate& isolate, kj::Maybe<kj::Rc<kj::ForkedPromise<void>>> termination)
++      const Worker::Isolate& isolate, kj::Maybe<kj::Rc<kj::ForkedPromise<void>>> termination,
++      kj::Own<duru::RequestCpu> cpu = kj::refcounted<duru::RequestCpu>())
+       : isolate(kj::atomicAddRef(isolate)),
+-        terminated(kj::mv(termination)) {}
++        terminated(kj::mv(termination)),
++        cpu(kj::mv(cpu)) {}
+ 
+   kj::Own<void> enterJs(jsg::Lock& lock, IoContext& context) override {
+     if (isCondemned()) {
+       lock.v8Isolate->TerminateExecution();
+     }
+-    return {};
++    return kj::heap<JsScope>(*this, lock.v8Isolate);
+   }
+   void topUpActor() override {}
+   void newSubrequest(bool isInHouse) override {}
+@@ -282,20 +286,33 @@ class SingleTenantLimitEnforcer final: public LimitEnforcer {
+     if (isCondemned()) {
+       return EventOutcome::EXCEEDED_MEMORY;
+     }
++    if (cpuExceeded) {
++      return EventOutcome::EXCEEDED_CPU;
++    }
+     return kj::none;
+   }
+   kj::Promise<void> onLimitsExceeded() override {
++    kj::Promise<void> result = kj::NEVER_DONE;
+     KJ_IF_SOME(promise, terminated) {
+-      return promise->addBranch().then(
++      result = promise->addBranch().then(
+           []() { kj::throwException(IoContext::memoryLimitException()); });
+     }
+-    return kj::NEVER_DONE;
++    if (duru::cpuLimit() != kj::none) {
++      auto paf = kj::newPromiseAndFulfiller<void>();
++      onCpuExceeded = kj::mv(paf.fulfiller);
++      result = result.exclusiveJoin(
++          paf.promise.then([]() { kj::throwException(cpuLimitException()); }));
++    }
++    return result;
+   }
+   void setCpuLimitNearlyExceededCallback(kj::Function<void()> cb) override {}
+   void requireLimitsNotExceeded() override {
+     if (isCondemned()) {
+       kj::throwException(IoContext::memoryLimitException());
+     }
++    if (cpuExceeded) {
++      kj::throwException(cpuLimitException());
++    }
+   }
+   void reportMetrics(RequestObserver& requestMetrics) override {}
+   kj::Duration consumeTimeElapsedForPeriodicLogging() override {
+@@ -310,8 +327,34 @@ class SingleTenantLimitEnforcer final: public LimitEnforcer {
+     return isolate->getLimitEnforcer().hasExcessivelyExceededHeapLimit();
+   }
+ 
++  struct JsScope {
++    SingleTenantLimitEnforcer& enforcer;
++    kj::Maybe<duru::CpuScope> cpuScope;
++    JsScope(SingleTenantLimitEnforcer& enforcer, v8::Isolate* isolate): enforcer(enforcer) {
++      cpuScope.emplace(isolate, enforcer.cpu->used);
++    }
++    ~JsScope() noexcept {
++      cpuScope = kj::none;
++      KJ_IF_SOME(limit, duru::cpuLimit()) {
++        if (enforcer.cpu->used >= limit && !enforcer.cpuExceeded) {
++          enforcer.cpuExceeded = true;
++          KJ_IF_SOME(fulfiller, enforcer.onCpuExceeded) fulfiller->fulfill();
++        }
++      }
++    }
++  };
++
++  static kj::Exception cpuLimitException() {
++    auto e = JSG_KJ_EXCEPTION(OVERLOADED, Error, "Worker exceeded CPU time limit.");
++    e.setDetail(CPU_LIMIT_DETAIL_ID, kj::heapArray<kj::byte>(0));
++    return e;
++  }
++
+   kj::Own<const Worker::Isolate> isolate;
+   kj::Maybe<kj::Rc<kj::ForkedPromise<void>>> terminated;
++  kj::Own<duru::RequestCpu> cpu;
++  bool cpuExceeded = false;
++  kj::Maybe<kj::Own<kj::PromiseFulfiller<void>>> onCpuExceeded;
+ };
+ 
+ // The clock JavaScript sees: the calendar clock for `now()`, timers measured from a fresh
+diff --git a/src/workerd/server/factory/worker-factory.c++ b/src/workerd/server/factory/worker-factory.c++
+index 8f5024f..4aebad7 100644
+--- a/src/workerd/server/factory/worker-factory.c++
++++ b/src/workerd/server/factory/worker-factory.c++
+@@ -421,15 +421,17 @@ class GuardedIsolateObserver final: public IsolateObserver {
+ // Records a request's outcome on its tracer, wrapping the WorkerInterface to observe failures.
+ class RequestObserverWithTracer final: public RequestObserver, public WorkerInterface {
+  public:
+-  explicit RequestObserverWithTracer(kj::Maybe<kj::Rc<WorkerTracer>> tracer)
+-      : tracer(kj::mv(tracer)) {}
++  explicit RequestObserverWithTracer(
++      kj::Maybe<kj::Rc<WorkerTracer>> tracer, kj::Own<duru::RequestCpu> cpu)
++      : tracer(kj::mv(tracer)),
++        cpu(kj::mv(cpu)) {}
+ 
+   ~RequestObserverWithTracer() noexcept(false) {
+     KJ_IF_SOME(t, tracer) {
+       KJ_IF_SOME(ioContext, IoContext::tryCurrent()) {
+         t->recordTimestamp(ioContext.now());
+       }
+-      t->setOutcome(outcome, 0 * kj::MILLISECONDS, 0 * kj::MILLISECONDS);
++      t->setOutcome(outcome, cpu->used, kj::systemPreciseMonotonicClock().now() - start);
+     }
+   }
+ 
+@@ -501,6 +503,8 @@ class RequestObserverWithTracer final: public RequestObserver, public WorkerInte
+ 
+  private:
+   kj::Maybe<kj::Rc<WorkerTracer>> tracer;
++  kj::Own<duru::RequestCpu> cpu;
++  kj::TimePoint start = kj::systemPreciseMonotonicClock().now();
+   kj::Maybe<WorkerInterface&> inner;
+   EventOutcome outcome = EventOutcome::OK;
+ 
+@@ -1189,9 +1193,10 @@ kj::Maybe<kj::Rc<WorkerTracer>> makeWorkerTracer(CompiledWorker::Impl& worker,
+   return kj::mv(tracer);
+ }
+ 
+-kj::Own<SingleTenantLimitEnforcer> makeLimitEnforcer(CompiledWorker::Impl& worker) {
++kj::Own<SingleTenantLimitEnforcer> makeLimitEnforcer(CompiledWorker::Impl& worker,
++    kj::Own<duru::RequestCpu> cpu = kj::refcounted<duru::RequestCpu>()) {
+   return kj::heap<SingleTenantLimitEnforcer>(
+-      worker.getWorker().getIsolate(), worker.termination.clone());
++      worker.getWorker().getIsolate(), worker.termination.clone(), kj::mv(cpu));
+ }
+ 
+ kj::Own<WorkerInterface> createEntrypoint(CompiledWorker::Impl& worker,
+@@ -1211,8 +1216,9 @@ kj::Own<WorkerInterface> createEntrypoint(CompiledWorker::Impl& worker,
+         makeWorkerTracer(worker, entrypointName, actor, kj::mv(tails), worker.otlpExporter.clone());
+   }
+ 
++  auto cpu = kj::refcounted<duru::RequestCpu>();
+   kj::Own<RequestObserver> observer =
+-      kj::refcounted<RequestObserverWithTracer>(workerTracer.clone());
++      kj::refcounted<RequestObserverWithTracer>(workerTracer.clone(), kj::addRef(*cpu));
+ 
+   kj::Maybe<tracing::InvocationSpanContext> triggerContext;
+   KJ_IF_SOME(ctx, metadata.userSpanParent.toSpanContext()) {
+@@ -1224,7 +1230,7 @@ kj::Own<WorkerInterface> createEntrypoint(CompiledWorker::Impl& worker,
+ 
+   auto ioChannelFactory = kj::rc<RustIoChannelFactory>(kj::addRef(worker), kj::mv(channels),
+       accessInfo.map([](kj::Own<AccessInfo>& info) { return kj::addRef(*info); }));
+-  auto limitEnforcer = makeLimitEnforcer(worker);
++  auto limitEnforcer = makeLimitEnforcer(worker, kj::mv(cpu));
+   return newWorkerEntrypoint(threadContext, kj::atomicAddRef(worker.getWorker()),
+       entrypointName.clone(), kj::mv(props), kj::mv(actor), kj::mv(limitEnforcer), {},
+       kj::mv(ioChannelFactory), kj::mv(observer), worker.waitUntilTasks, true, kj::mv(workerTracer),

@@ -60,7 +60,9 @@ type Options struct {
 	WorkerJWT      string
 	LeasePubKey    ed25519.PublicKey
 	Runtime        runtime.Runtime
-	BundleDir      string
+	// DisableKeepAlives opens a new connection to the runtime for every request.
+	DisableKeepAlives bool
+	BundleDir         string
 
 	// MinIdle is the minimum idle time before a deployment may be evicted
 	// (env DURUPAGES_BUNDLE_MIN_IDLE, default 1h).
@@ -234,6 +236,7 @@ func New(opts Options) (*Shim, error) {
 	s.transport = &http.Transport{
 		MaxIdleConns:        100,
 		MaxIdleConnsPerHost: 100,
+		DisableKeepAlives:   opts.DisableKeepAlives,
 	}
 
 	if err := os.MkdirAll(opts.BundleDir, 0o700); err != nil {

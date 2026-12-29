@@ -4,6 +4,7 @@
 package main
 
 import (
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -252,5 +253,30 @@ func TestParseConfigRequiredFlags(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "--hub-advertise-addr") {
 		t.Fatalf("error does not name the flag: %v", err)
+	}
+}
+
+func TestParseConfigIsolateHeapLimit(t *testing.T) {
+	for value, ok := range map[string]bool{"0": true, "128": true, "3584": true, "3585": false, "-1": false} {
+		cfg, err := parseConfig(requiredArgs("--worker-isolate-heap-limit-mb="+value), noEnv)
+		if (err == nil) != ok {
+			t.Errorf("%s: err = %v, want ok = %v", value, err, ok)
+		}
+		if ok && strconv.FormatInt(cfg.heapLimitMB, 10) != value {
+			t.Errorf("%s: heapLimitMB = %d", value, cfg.heapLimitMB)
+		}
+	}
+}
+
+func TestParseConfigWorkerCPU(t *testing.T) {
+	for arg, ok := range map[string]bool{
+		"--worker-request-cpu-limit=10s": true, "--worker-request-cpu-limit=0": true,
+		"--worker-request-cpu-limit=10": false, "--worker-request-cpu-limit=-1s": false,
+		"--worker-threads=1": true, "--worker-threads=256": true,
+		"--worker-threads=0": false, "--worker-threads=257": false, "--worker-threads=x": false,
+	} {
+		if _, err := parseConfig(requiredArgs(arg), noEnv); (err == nil) != ok {
+			t.Errorf("%s: err = %v, want ok = %v", arg, err, ok)
+		}
 	}
 }

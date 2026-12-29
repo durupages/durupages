@@ -141,11 +141,23 @@ func main() {
 
 	bundleDir := envOr("DURUPAGES_BUNDLE_DIR", "/bundles")
 	workDir := envOr("DURUPAGES_RUNTIME_WORKDIR", bundleDir+"/.runtime")
+	heapLimitMB := envInt64("DURUPAGES_ISOLATE_HEAP_LIMIT_MB", 0)
+	if heapLimitMB < 0 || heapLimitMB > workerdruntime.MaxHeapLimitMB {
+		fatalf("durupages-worker-shim: DURUPAGES_ISOLATE_HEAP_LIMIT_MB=%d is not between 0 and %d", heapLimitMB, workerdruntime.MaxHeapLimitMB)
+	}
+	threads := envInt64("DURUPAGES_WORKERD_THREADS", 4)
+	if threads < 1 || threads > workerdruntime.MaxThreads {
+		fatalf("durupages-worker-shim: DURUPAGES_WORKERD_THREADS=%d is not between 1 and %d", threads, workerdruntime.MaxThreads)
+	}
 	rt := workerdruntime.New(workerdruntime.Options{
 		WorkerdBin: envOr("DURUPAGES_WORKERD_BIN", "workerd"),
 		WorkDir:    workDir,
 		DropToUID:  int(envInt64("DURUPAGES_WORKERD_UID", 0)),
 		DropToGID:  int(envInt64("DURUPAGES_WORKERD_GID", 0)),
+
+		HeapLimitMB: int(heapLimitMB),
+		CPULimit:    envDuration("DURUPAGES_REQUEST_CPU_LIMIT", 30*time.Second),
+		Threads:     int(threads),
 	})
 
 	opts := shim.Options{
@@ -156,7 +168,10 @@ func main() {
 		WorkerJWT:      workerJWT,
 		LeasePubKey:    ed25519.PublicKey(pubRaw),
 		Runtime:        rt,
-		BundleDir:      bundleDir,
+		// workerd assigns a thread per connection. On a reused one, a request
+		// would wait behind whatever keeps that thread busy.
+		DisableKeepAlives: threads > 1,
+		BundleDir:         bundleDir,
 		// The shim advertises this address to the controller (Register), which
 		// hands it to the router as the lease endpoint. The controller does not
 		// inject the pod IP, so the shim discovers its own routable pod IP here

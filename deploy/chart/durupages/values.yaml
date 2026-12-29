@@ -225,10 +225,11 @@ createWorkerNamespace: true
 workerServiceAccount: durupages-worker-noperm
 
 worker:
-  # -- Worker image (shim + durupages-workerd) the controller stamps onto pods.
+  # -- Worker image (shim + workerd) the controller stamps onto pods. It has its
+  #    own version, <workerd release>-duru<revision>, not the chart's.
   image:
     repository: ghcr.io/durupages/durupages-worker
-    tag: "worker-v1.20260721.1-duru6"
+    tag: "v1.20261225.1-duru1"
     # -- Pin an exact image by digest ("sha256:..."). Takes precedence
     #    over tag, which is a moving pointer the registry can repoint.
     digest: ""
@@ -236,6 +237,17 @@ worker:
   cpuLimit: "1"
   # -- Default per-tenant worker pod memory limit.
   memLimit: "512Mi"
+  # -- Memory cap of each page in MiB, up to 3584 (empty = none). A page that
+  #    exceeds it fails its requests and starts over; without a cap it can take
+  #    down the whole worker pod. Set it below memLimit.
+  isolateHeapLimitMb: ""
+  # -- CPU time a request may use before it is stopped, e.g. "10s" (empty = 30s,
+  #    "0" = no limit).
+  requestCpuLimit: ""
+  # -- Threads that serve requests in a worker pod (empty = 4). A page that keeps
+  #    one busy does not stop the others. Each thread has its own copy of a page,
+  #    so isolateHeapLimitMb applies per thread.
+  threads: ""
   # -- Deployment LRU eviction min idle time propagated to worker pods (empty = shim default 1h).
   bundleMinIdle: ""
   # -- Worker bundle disk cache cap propagated to worker pods (empty = shim default 2GiB).
