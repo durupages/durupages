@@ -48,6 +48,8 @@ ENTRYPOINT ["/durupages-hub"]
 # The worker image needs a libc for workerd; use debian-slim (still nonroot).
 FROM debian:trixie-slim AS worker
 RUN useradd -u 10001 -r shim && useradd -u 10002 -r workerd
+# workerd does not start without CA certificates, and pages need them for HTTPS.
+COPY --from=workerd-fetch /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY --from=workerd-fetch /usr/local/bin/workerd /usr/local/bin/workerd
 COPY --from=build /out/durupages-worker-shim /durupages-worker-shim
 USER 10001

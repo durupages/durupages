@@ -73,7 +73,7 @@ jobs:
           echo "workerd=$workerd" >> "$GITHUB_OUTPUT"
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
-      # The arm64 image only runs `useradd` and the test below under emulation;
+      # The arm64 image runs `useradd` and the check below under emulation;
       # the shim is cross-compiled.
       - uses: docker/setup-qemu-action@v4
         with:
@@ -82,13 +82,13 @@ jobs:
       - uses: docker/setup-buildx-action@v4
 
       - name: Build and test each platform
-        # Starts the binary on the image's own base: a missing or too old library
-        # would otherwise show up only as failing requests in production.
+        # Serves a request from the image itself: a missing library or file would
+        # otherwise show up only as failing requests in production.
         run: |
           set -euo pipefail
           for arch in amd64 arm64; do
             docker buildx build --target worker --platform "linux/$arch" --load -t "worker:$arch" .
-            docker run --rm --platform "linux/$arch" --entrypoint /usr/local/bin/workerd "worker:$arch" --version
+            ./scripts/check-worker-image.sh "worker:$arch" "linux/$arch"
           done
 
       - name: Log in to GHCR
