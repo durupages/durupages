@@ -33,6 +33,10 @@ git -C "$src" reset -q --hard "v$version"
 git -C "$src" clean -qfd
 git -C "$src" apply "$PWD"/patches/*.patch
 
+# Bazel looks for an Android SDK where these point, and fails if there is none.
+# CI runners have them set.
+unset "${!ANDROID_@}"
+
 args=(--config="$config" --strip=always --disk_cache="$cache")
 [[ -z "${DURUPAGES_BUILD_JOBS:-}" ]] || args+=(--jobs="$DURUPAGES_BUILD_JOBS")
 [[ -z "${DURUPAGES_BUILD_MEM_MB:-}" ]] || args+=(--local_resources=memory="$DURUPAGES_BUILD_MEM_MB")
