@@ -15,6 +15,7 @@ package workerdruntime
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -33,6 +34,9 @@ import (
 
 // compile-time check that *Runtime satisfies the extension point.
 var _ runtime.Runtime = (*Runtime)(nil)
+
+// maxOutputLine bounds how much of one workerd output line is held in memory.
+const maxOutputLine = 1 << 20
 
 // killGrace is how long Close waits after SIGTERM before escalating to SIGKILL.
 // It is a package variable so tests can shorten it.
@@ -138,7 +142,7 @@ func (r *Runtime) Launch(ctx context.Context, spec runtime.InstanceSpec) (runtim
 		killGrace: killGrace,
 		done:      make(chan struct{}),
 	}
-	if err := r.start(inst); err != nil {
+	if err := r.start(inst, spec.RedactOutput); err != nil {
 		_ = os.RemoveAll(dir)
 		return nil, err
 	}
@@ -147,7 +151,7 @@ func (r *Runtime) Launch(ctx context.Context, spec runtime.InstanceSpec) (runtim
 
 // start spawns workerd for inst, wiring output capture and the optional uid/gid
 // drop with an automatic EPERM fallback.
-func (r *Runtime) start(inst *instance) error {
+func (r *Runtime) start(inst *instance, redact func(string) string) error {
 	cmd := exec.Command(r.bin, "serve", "config.capnp")
 	cmd.Dir = inst.dir
 	// Cleared environment: only a minimal PATH so the binary and its loader
@@ -194,8 +198,8 @@ func (r *Runtime) start(inst *instance) error {
 	}
 
 	inst.cmd = cmd
-	go pipePrefixed(r.stderr, stdout)
-	go pipePrefixed(r.stderr, stderr)
+	go pipePrefixed(r.stderr, stdout, redact)
+	go pipePrefixed(r.stderr, stderr, redact)
 	go func() {
 		inst.waitErr = cmd.Wait()
 		close(inst.done)
@@ -347,10 +351,38 @@ func writeFiles(dir string, files map[string][]byte) error {
 }
 
 // pipePrefixed copies r to w line by line, prefixing each line with "[workerd]".
-func pipePrefixed(w io.Writer, r io.Reader) {
-	sc := bufio.NewScanner(r)
-	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-	for sc.Scan() {
-		fmt.Fprintf(w, "[workerd] %s\n", sc.Text())
+// It reads until r ends no matter what the lines look like: pages can print
+// here, and workerd blocks once the pipe is full and nobody reads it. A line
+// longer than maxOutputLine is replaced by a note, not cut, because redact
+// (optional) would not recognize part of a Secret.
+func pipePrefixed(w io.Writer, r io.Reader, redact func(string) string) {
+	br := bufio.NewReaderSize(r, 64*1024)
+	var line []byte
+	size := 0 // length of the current line, including what was not kept
+	for {
+		chunk, err := br.ReadSlice('\n')
+		ended := err == nil
+		chunk = bytes.TrimSuffix(chunk, []byte("\n"))
+		size += len(chunk)
+		if size <= maxOutputLine {
+			line = append(line, chunk...)
+		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
+		}
+		switch {
+		case size > maxOutputLine:
+			fmt.Fprintf(w, "[workerd] (line of %d bytes omitted)\n", size)
+		case ended || size > 0:
+			text := string(bytes.TrimSuffix(line, []byte("\r")))
+			if redact != nil {
+				text = redact(text)
+			}
+			fmt.Fprintf(w, "[workerd] %s\n", text)
+		}
+		if !ended {
+			return
+		}
+		line, size = line[:0], 0
 	}
 }

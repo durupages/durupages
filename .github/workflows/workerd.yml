@@ -136,10 +136,12 @@ jobs:
           # build.sh points its --disk_cache here; keyed by (arch, workerd ref)
           # so a repin gets a fresh cache while same-ref rebuilds stay warm. The
           # disk cache holds compiled objects and is not portable across arches.
+          # "release" names the build flags: actions/cache never overwrites a key
+          # that hit, so changing the flags needs a new key.
           path: ~/.cache/durupages-workerd
-          key: workerd-diskcache-${{ matrix.arch }}-${{ needs.version.outputs.workerd_ref }}
+          key: workerd-diskcache-release-${{ matrix.arch }}-${{ needs.version.outputs.workerd_ref }}
           restore-keys: |
-            workerd-diskcache-${{ matrix.arch }}-
+            workerd-diskcache-release-${{ matrix.arch }}-
 
       - name: Build durupages-workerd
         env:

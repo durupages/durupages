@@ -4,8 +4,11 @@
 package workerdruntime
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"os/exec"
@@ -270,4 +273,125 @@ func TestIntegrationRealWorkerd(t *testing.T) {
 	if resp.StatusCode != 200 {
 		t.Errorf("status = %d, want 200", resp.StatusCode)
 	}
+}
+
+// TestPipePrefixedSurvivesLongLines guards against the pipe being abandoned:
+// once nobody reads it, workerd blocks on its next write and stops serving.
+func TestPipePrefixedSurvivesLongLines(t *testing.T) {
+	atLimit := strings.Repeat("a", maxOutputLine)
+	tooLong := strings.Repeat("b", maxOutputLine+1)
+	huge := strings.Repeat("c", 5*maxOutputLine)
+
+	for _, tc := range []struct{ name, in, want string }{
+		{"short", "one\ntwo\n", "[workerd] one\n[workerd] two\n"},
+		{"empty line", "one\n\ntwo\n", "[workerd] one\n[workerd] \n[workerd] two\n"},
+		{"crlf", "one\r\n", "[workerd] one\n"},
+		{"no final newline", "one\ntwo", "[workerd] one\n[workerd] two\n"},
+		{"at the limit", atLimit + "\nnext\n", "[workerd] " + atLimit + "\n[workerd] next\n"},
+		{"over the limit", tooLong + "\nnext\n",
+			fmt.Sprintf("[workerd] (line of %d bytes omitted)\n[workerd] next\n", len(tooLong))},
+		{"far over the limit, no final newline", "prev\n" + huge,
+			fmt.Sprintf("[workerd] prev\n[workerd] (line of %d bytes omitted)\n", len(huge))},
+		{"nothing", "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pr, pw := io.Pipe()
+			go func() {
+				_, _ = io.WriteString(pw, tc.in)
+				pw.Close()
+			}()
+			var out bytes.Buffer
+			pipePrefixed(&out, pr, nil)
+
+			// An early return leaves input unread, and the writer blocked.
+			if n, _ := pr.Read(make([]byte, 1)); n != 0 {
+				t.Fatal("pipePrefixed returned before the end of the output")
+			}
+			if out.String() != tc.want {
+				t.Errorf("output differs: got %d bytes %.80q, want %d bytes %.80q", out.Len(), out.String(), len(tc.want), tc.want)
+			}
+		})
+	}
+}
+
+// TestIntegrationLongConsoleLine is the same guard end to end: a page that logs
+// one very long line must not stop the pages that share its workerd.
+func TestIntegrationLongConsoleLine(t *testing.T) {
+	bin := os.Getenv("DURUPAGES_WORKERD_BIN")
+	if bin == "" {
+		t.Skip("DURUPAGES_WORKERD_BIN not set")
+	}
+	spec := lifecycleSpec(t)
+	spec.Pages[0].BundleDir = writeBundle(t, filepath.Join(t.TempDir(), "blog"), map[string]string{
+		"worker/index.js": "export default { async fetch() { console.log('x'.repeat(3 << 20)); return new Response('ok'); } }\n",
+	})
+	rt := New(Options{WorkerdBin: bin, WorkDir: t.TempDir(), Stderr: io.Discard})
+	inst, err := rt.Launch(context.Background(), spec)
+	if err != nil {
+		t.Fatalf("Launch: %v", err)
+	}
+	defer inst.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	if err := inst.WaitReady(ctx); err != nil {
+		t.Fatalf("WaitReady: %v", err)
+	}
+	client := &http.Client{Timeout: 10 * time.Second}
+	for i := 1; i <= 3; i++ {
+		req, _ := http.NewRequest(http.MethodGet, "http://"+inst.Endpoint()+"/", nil)
+		req.Header.Set("X-DuruPages-Page", "blog")
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("request %d: %v", i, err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != 200 {
+			t.Errorf("request %d: status = %d, want 200", i, resp.StatusCode)
+		}
+	}
+}
+
+// workerd prints console output on its own stdout, outside the tail trace.
+func TestIntegrationOutputIsRedacted(t *testing.T) {
+	bin := os.Getenv("DURUPAGES_WORKERD_BIN")
+	if bin == "" {
+		t.Skip("DURUPAGES_WORKERD_BIN not set")
+	}
+	dir := writeBundle(t, t.TempDir(), map[string]string{"worker/index.js": `
+export default { fetch(request, env) { console.log("token is", env.TOKEN); return new Response("ok"); } };
+`})
+	out, w := io.Pipe()
+	inst, err := New(Options{WorkerdBin: bin, WorkDir: t.TempDir(), Stderr: w}).Launch(context.Background(), runtime.InstanceSpec{
+		AssetsEndpoint: "127.0.0.1:8081", TailEndpoint: "127.0.0.1:8082",
+		Pages:        []runtime.PageWorker{{PageID: "blog", BundleDir: dir, Secret: map[string]string{"TOKEN": "secret-value"}}},
+		RedactOutput: func(line string) string { return strings.ReplaceAll(line, "secret-value", "[gone]") },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer inst.Close()
+	defer out.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	stop := context.AfterFunc(ctx, func() { out.Close() })
+	defer stop()
+	if err := inst.WaitReady(ctx); err != nil {
+		t.Fatal(err)
+	}
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+inst.Endpoint()+"/", nil)
+	req.Header.Set("X-DuruPages-Page", "blog")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	for sc := bufio.NewScanner(out); sc.Scan(); {
+		if line := sc.Text(); strings.Contains(line, "token is") {
+			if line != "[workerd] token is [gone]" {
+				t.Errorf("got %q", line)
+			}
+			return
+		}
+	}
+	t.Error("console output not found")
 }

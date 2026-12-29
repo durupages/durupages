@@ -36,10 +36,11 @@ type redactor struct {
 	needles []secretNeedle // sorted longest-first so overlaps redact greedily
 }
 
-// newRedactor builds a redactor from the merged Secret map (key -> value) of
-// the loaded pages. Each eligible value is matched raw and in its common
+// newRedactor builds a redactor from the Secret maps (key -> value) of the
+// loaded deployments. They stay separate because two pages may use one key for
+// different values. Each eligible value is matched raw and in its common
 // encodings (URL-escaped, standard base64 with and without padding).
-func newRedactor(secrets map[string]string) *redactor {
+func newRedactor(secrets ...map[string]string) *redactor {
 	var needles []secretNeedle
 	seen := map[string]bool{}
 	add := func(needle, key string) {
@@ -49,14 +50,25 @@ func newRedactor(secrets map[string]string) *redactor {
 		seen[needle] = true
 		needles = append(needles, secretNeedle{needle: needle, replacement: "[REDACTED:" + key + "]"})
 	}
-	for key, val := range secrets {
-		if len(val) < minSecretLen {
-			continue
+	for _, set := range secrets {
+		for key, val := range set {
+			if len(val) < minSecretLen {
+				continue
+			}
+			add(val, key)
+			add(url.QueryEscape(val), key)
+			add(base64.StdEncoding.EncodeToString([]byte(val)), key)
+			add(base64.RawStdEncoding.EncodeToString([]byte(val)), key)
+			// Engine output is redacted line by line, so a value that spans lines
+			// (a PEM key) never appears whole there.
+			if strings.Contains(val, "\n") {
+				for _, line := range strings.Split(val, "\n") {
+					if line = strings.TrimSpace(line); len(line) >= minSecretLen {
+						add(line, key)
+					}
+				}
+			}
 		}
-		add(val, key)
-		add(url.QueryEscape(val), key)
-		add(base64.StdEncoding.EncodeToString([]byte(val)), key)
-		add(base64.RawStdEncoding.EncodeToString([]byte(val)), key)
 	}
 	sort.Slice(needles, func(i, j int) bool {
 		return len(needles[i].needle) > len(needles[j].needle)
@@ -98,18 +110,13 @@ func (r *redactor) apply(u *usage.RequestUsage) {
 	}
 }
 
-// rebuildRedactorLocked rebuilds the Secret-value redactor from the currently
-// active load set. Callers hold s.mu.
+// rebuildRedactorLocked rebuilds the Secret-value redactor from every loaded
+// deployment, not only the active ones: a superseded deployment may still be
+// finishing requests. Callers hold s.mu.
 func (s *Shim) rebuildRedactorLocked() {
-	merged := map[string]string{}
-	for _, depID := range s.active {
-		dep := s.deployments[depID]
-		if dep == nil {
-			continue
-		}
-		for k, v := range dep.secret {
-			merged[k] = v
-		}
+	secrets := make([]map[string]string, 0, len(s.deployments))
+	for _, dep := range s.deployments {
+		secrets = append(secrets, dep.secret)
 	}
-	s.redactor.Store(newRedactor(merged))
+	s.redactor.Store(newRedactor(secrets...))
 }

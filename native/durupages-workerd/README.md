@@ -57,6 +57,8 @@ cd native/durupages-workerd
 
 - V8 를 소스에서 빌드하므로 최초 빌드는 오래 걸립니다(수십 분). `--disk_cache` 로 재빌드는 캐시를
   재사용합니다. 메모리 사용량이 커서 `DURUPAGES_BUILD_JOBS` / `DURUPAGES_BUILD_MEM_MB` 로 조절합니다.
+- 공식 배포판과 같은 `--config=release_linux --strip=always` 로 빌드합니다. 빼면 Bazel 기본값인
+  최적화 없는 빌드가 되어 요청당 CPU 를 2~4배 씁니다.
 - 산출물은 `Dockerfile` 의 worker 이미지에 넣어 사용합니다(현재는 dev fallback 으로 공식 workerd 를
   번들). CI 의 worker 이미지 릴리스는 이 바이너리가 준비되면 활성화합니다.
 

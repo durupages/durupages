@@ -128,6 +128,8 @@ func (s *Shim) load(ctx context.Context, pageID, deploymentID string) error {
 	}
 	s.mu.Lock()
 	s.deployments[deploymentID] = dep
+	// Before the swap: the new instance can print Secrets while it starts.
+	s.rebuildRedactorLocked()
 	s.mu.Unlock()
 
 	if err := s.swap(ctx, func(cur map[string]string) map[string]string {
@@ -194,7 +196,6 @@ func (s *Shim) swap(ctx context.Context, mutate func(cur map[string]string) map[
 
 	s.mu.Lock()
 	s.active = desired
-	s.rebuildRedactorLocked()
 	s.mu.Unlock()
 
 	if old != nil {
@@ -220,6 +221,7 @@ func (s *Shim) buildSpecLocked(active map[string]string) (runtime.InstanceSpec, 
 	spec := runtime.InstanceSpec{
 		AssetsEndpoint: s.assetsEndpoint,
 		TailEndpoint:   s.tailEndpoint,
+		RedactOutput:   func(line string) string { return s.redactor.Load().redactString(line) },
 	}
 	for _, pageID := range pageIDs {
 		dep := s.deployments[active[pageID]]

@@ -986,7 +986,8 @@ type Exception struct {
 | CPUTime | **workerd(tail trace) 에서 수집** — 단, 공식 workerd 바이너리는 trace 의 cpuTime/wallTime 을 0 으로 하드코딩하므로(소스 분석 + 로컬 실측으로 확인, 6.6), durupages-workerd 임베더가 `LimitEnforcer`/`RequestObserver` 실구현으로 요청별 thread CPU 시간을 측정해 `setOutcome()` 에 실측값을 채웁니다. V8 의 JS 실행은 isolate lock 으로 직렬화되므로 동시 요청이 많아도 요청별 귀속이 정확합니다. OS(cgroup) 계층 계측은 사용하지 않습니다 |
 
 - 요청과 무관한 workerd 프로세스 레벨 stdout/stderr(기동 로그 등)는 shim 이 child pipe 로 캡처해
-  자신의 stdout 으로 이어써서 **pod log** 로 남깁니다 (RequestUsage 에는 포함하지 않음).
+  자신의 stderr 로 이어써서 **pod log** 로 남깁니다 (RequestUsage 에는 포함하지 않음). workerd 는 page 의
+  `console` 출력도 여기에 쓰므로 줄 단위로 Secret 값을 redaction 합니다 (9.4).
 - router 도 static 요청에 대해 동일 계열의 경량 이벤트 `StaticAccess{tenantId, pageId, deploymentId,
   timestamp, event(request/response), bytesSent}` 를 생성합니다 (logs/cpu 없음).
 
@@ -1018,7 +1019,7 @@ type LogSink interface {
 
 - **헤더 redaction**: `Authorization`, `Cookie`, `Set-Cookie`, `X-Api-Key` 등은 기본적으로
   `[REDACTED]` 처리합니다 (redaction 목록은 전역 설정, page 별 추가 가능).
-- **Secret 값 자동 redaction**: shim 은 로드된 page 들의 `PageConfig.Secret` **값 집합**을 유지하고,
+- **Secret 값 자동 redaction**: shim 은 로드된 모든 배포(교체되어 drain 중인 배포 포함)의 `PageConfig.Secret` **값 집합**을 유지하고,
   `RequestUsage` 생성 시점에 logs 의 message, exceptions 의 message/stack, event 의 헤더 값에서
   해당 값이 발견되면 `[REDACTED:{SECRET_KEY}]` 로 치환합니다.
   - 이벤트가 pod 를 떠나기 전(shim)에 수행되므로 **hub 전송 경로와 pod log(JSON Lines) 경로 모두**에
@@ -1180,7 +1181,7 @@ services:
   postgres:
     image: postgres:16
   minio:                    # S3 호환 Storage
-    image: minio/minio
+    image: cgr.dev/chainguard/minio
   controller:               # 로컬 빌드 이미지, k3s kubeconfig 사용
     build: { target: controller }
     environment: [KUBECONFIG=/kube/kubeconfig, ...]
