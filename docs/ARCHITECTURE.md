@@ -1024,7 +1024,7 @@ type LogSink interface {
 
 - **헤더 redaction**: `Authorization`, `Cookie`, `Set-Cookie`, `X-Api-Key` 등은 기본적으로
   `[REDACTED]` 처리합니다 (redaction 목록은 전역 설정, page 별 추가 가능).
-- **Secret 값 자동 redaction**: shim 은 로드된 page 들의 `PageConfig.Secret` **값 집합**을 유지하고,
+- **Secret 값 자동 redaction**: shim 은 로드된 모든 배포(교체되어 drain 중인 배포 포함)의 `PageConfig.Secret` **값 집합**을 유지하고,
   `RequestUsage` 생성 시점에 logs 의 message, exceptions 의 message/stack, event 의 헤더 값에서
   해당 값이 발견되면 `[REDACTED:{SECRET_KEY}]` 로 치환합니다.
   - 이벤트가 pod 를 떠나기 전(shim)에 수행되므로 **hub 전송 경로와 pod log(JSON Lines) 경로 모두**에

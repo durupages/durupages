@@ -37,10 +37,11 @@ type redactor struct {
 	needles []secretNeedle // sorted longest-first so overlaps redact greedily
 }
 
-// newRedactor builds a redactor from the merged Secret map (key -> value) of
-// the loaded pages. Each eligible value is matched raw and in its common
+// newRedactor builds a redactor from the Secret maps (key -> value) of the
+// loaded deployments. They stay separate because two pages may use one key for
+// different values. Each eligible value is matched raw and in its common
 // encodings (URL-escaped, standard base64 with and without padding).
-func newRedactor(secrets map[string]string) *redactor {
+func newRedactor(secrets ...map[string]string) *redactor {
 	var needles []secretNeedle
 	seen := map[string]bool{}
 	add := func(needle, key string) {
@@ -50,21 +51,23 @@ func newRedactor(secrets map[string]string) *redactor {
 		seen[needle] = true
 		needles = append(needles, secretNeedle{needle: needle, replacement: "[REDACTED:" + key + "]"})
 	}
-	for key, val := range secrets {
-		if len(val) < minSecretLen {
-			continue
-		}
-		add(val, key)
-		add(url.QueryEscape(val), key)
-		add(base64.StdEncoding.EncodeToString([]byte(val)), key)
-		add(base64.RawStdEncoding.EncodeToString([]byte(val)), key)
+	for _, set := range secrets {
+		for key, val := range set {
+			if len(val) < minSecretLen {
+				continue
+			}
+			add(val, key)
+			add(url.QueryEscape(val), key)
+			add(base64.StdEncoding.EncodeToString([]byte(val)), key)
+			add(base64.RawStdEncoding.EncodeToString([]byte(val)), key)
 
-		// The page never sees a database Secret as it is stored: workerd hands
-		// out a connection string with another host. Match the password too.
-		if db, ok, err := runtime.ParseDatabaseSecret(key, val); ok && err == nil && len(db.Password) >= minSecretLen {
-			add(db.Password, key)
-			add(url.QueryEscape(db.Password), key)
-			add(strings.TrimPrefix(url.UserPassword("", db.Password).String(), ":"), key)
+			// The page never sees a database Secret as it is stored: workerd hands
+			// out a connection string with another host. Match the password too.
+			if db, ok, err := runtime.ParseDatabaseSecret(key, val); ok && err == nil && len(db.Password) >= minSecretLen {
+				add(db.Password, key)
+				add(url.QueryEscape(db.Password), key)
+				add(strings.TrimPrefix(url.UserPassword("", db.Password).String(), ":"), key)
+			}
 		}
 	}
 	sort.Slice(needles, func(i, j int) bool {
@@ -107,18 +110,13 @@ func (r *redactor) apply(u *usage.RequestUsage) {
 	}
 }
 
-// rebuildRedactorLocked rebuilds the Secret-value redactor from the currently
-// active load set. Callers hold s.mu.
+// rebuildRedactorLocked rebuilds the Secret-value redactor from every loaded
+// deployment, not only the active ones: a superseded deployment may still be
+// finishing requests. Callers hold s.mu.
 func (s *Shim) rebuildRedactorLocked() {
-	merged := map[string]string{}
-	for _, depID := range s.active {
-		dep := s.deployments[depID]
-		if dep == nil {
-			continue
-		}
-		for k, v := range dep.secret {
-			merged[k] = v
-		}
+	secrets := make([]map[string]string, 0, len(s.deployments))
+	for _, dep := range s.deployments {
+		secrets = append(secrets, dep.secret)
 	}
-	s.redactor.Store(newRedactor(merged))
+	s.redactor.Store(newRedactor(secrets...))
 }

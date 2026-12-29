@@ -5,6 +5,7 @@ package shim
 
 import (
 	"encoding/base64"
+	"fmt"
 	"net/url"
 	"testing"
 
@@ -48,6 +49,32 @@ func TestRedactDatabasePassword(t *testing.T) {
 		want := "postgres://app:[REDACTED:HYPERDRIVE_DB]@abc.hyperdrive.local:5432/site"
 		if got != want {
 			t.Errorf("password %q: got %q, want %q", password, got, want)
+		}
+	}
+}
+
+// Pages sharing a pod name their Secrets independently, and a superseded
+// deployment still finishes the requests it was serving when it was replaced.
+func TestRedactorCoversEveryLoadedDeployment(t *testing.T) {
+	const db = "postgres://app:%s@10.0.0.7:5432/site"
+	s := &Shim{
+		active: map[string]string{"a": "a2", "b": "b1"},
+		deployments: map[string]*deployment{
+			"a1": {pageID: "a", secret: map[string]string{"TOKEN": "token-of-a-before"}},
+			"a2": {pageID: "a", secret: map[string]string{"TOKEN": "token-of-a", "HYPERDRIVE_DB": fmt.Sprintf(db, "password-a")}},
+			"b1": {pageID: "b", secret: map[string]string{"TOKEN": "token-of-b", "HYPERDRIVE_DB": fmt.Sprintf(db, "password-b")}},
+		},
+	}
+	s.rebuildRedactorLocked()
+	for value, want := range map[string]string{
+		"token-of-a":        "[REDACTED:TOKEN]",
+		"token-of-b":        "[REDACTED:TOKEN]",
+		"token-of-a-before": "[REDACTED:TOKEN]",
+		"password-a":        "[REDACTED:HYPERDRIVE_DB]",
+		"password-b":        "[REDACTED:HYPERDRIVE_DB]",
+	} {
+		if got := s.redactor.Load().redactString(value); got != want {
+			t.Errorf("%s: got %q, want %q", value, got, want)
 		}
 	}
 }

@@ -230,7 +230,7 @@ func New(opts Options) (*Shim, error) {
 	}
 	s.cor = newCorrelator(s.now)
 	s.emitter = newEmitter(opts.LogClient, opts.LogWriter)
-	s.redactor.Store(newRedactor(nil))
+	s.redactor.Store(newRedactor())
 	s.transport = &http.Transport{
 		MaxIdleConns:        100,
 		MaxIdleConnsPerHost: 100,
