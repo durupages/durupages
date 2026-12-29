@@ -29,6 +29,7 @@ type tenantSpec struct {
 
 // tenantCfgSpec is the "config" object of a tenant.
 type tenantCfgSpec struct {
+	Pool           *string            `json:"pool,omitempty"`
 	MaxConcurrency *int               `json:"maxConcurrency,omitempty"`
 	IdleTTL        *string            `json:"idleTTL,omitempty"`
 	WorkerCPULimit *string            `json:"workerCPULimit,omitempty"`
@@ -44,6 +45,9 @@ func (t *tenantSpec) overlay(src tenantSpec) {
 		t.ID = src.ID
 	}
 	c, s := &t.Config, src.Config
+	if s.Pool != nil {
+		c.Pool = s.Pool
+	}
 	if s.MaxConcurrency != nil {
 		c.MaxConcurrency = s.MaxConcurrency
 	}

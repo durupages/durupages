@@ -23,7 +23,9 @@ import (
 	"context"
 	"crypto/ed25519"
 	"errors"
+	"fmt"
 	"log/slog"
+	"strings"
 	"sync"
 	"time"
 
@@ -119,6 +121,14 @@ type Options struct {
 	RequestCPULimit string
 	WorkerdThreads  string
 
+	// SharedPools are the pools a tenant can be put in with TenantConfig.Pool.
+	// PodAuth, which is required with them, identifies the pods that join.
+	SharedPools []SharedPool
+	PodAuth     PodAuthenticator
+	// SharedPoolMaxRequestsPerTenant is how many requests one tenant may have
+	// running and waiting in a shared pool (default 64). Further ones get 429.
+	SharedPoolMaxRequestsPerTenant int
+
 	// ScaleDownInterval is the scale-down / reconcile loop period (default 30s).
 	ScaleDownInterval time.Duration
 	// HeartbeatInterval is advertised to shims and drives the reconcile adoption
@@ -163,6 +173,8 @@ type Controller struct {
 	// the new bundle.
 	workerCA *caFileCache
 
+	shared map[string]SharedPool // by name
+
 	mu    sync.Mutex
 	pools map[string]*pool
 
@@ -181,6 +193,7 @@ type Controller struct {
 type leaseRec struct {
 	id       string
 	poolID   string
+	tenantID string
 	podName  string
 	deadline time.Time
 	released bool
@@ -224,6 +237,21 @@ func New(opts Options) (*Controller, error) {
 	setDurDefault(&opts.WorkerJWTTTL, time.Hour)
 	setDurDefault(&opts.LeaseGrace, 10*time.Second)
 	setDurDefault(&opts.DrainGrace, d.RequestTimeout)
+	setIntDefault(&opts.SharedPoolMaxRequestsPerTenant, 64)
+
+	shared := make(map[string]SharedPool, len(opts.SharedPools))
+	for _, sp := range opts.SharedPools {
+		if sp.Name == "" || sp.ServiceAccount == "" {
+			return nil, errors.New("controller: a shared pool needs a name and a service account")
+		}
+		if _, dup := shared[sp.Name]; dup {
+			return nil, fmt.Errorf("controller: shared pool %q is defined twice", sp.Name)
+		}
+		shared[sp.Name] = sp
+	}
+	if len(shared) > 0 && opts.PodAuth == nil {
+		return nil, errors.New("controller: SharedPools need PodAuth")
+	}
 
 	pub, ok := opts.SigningKey.Public().(ed25519.PublicKey)
 	if !ok {
@@ -264,6 +292,7 @@ func New(opts Options) (*Controller, error) {
 		workerCA: workerCA,
 		ctx:      ctx,
 		cancel:   cancel,
+		shared:   shared,
 		pools:    make(map[string]*pool),
 		leases:   make(map[string]*leaseRec),
 		waiters:  make(map[string]*waiter),
@@ -285,6 +314,9 @@ func (c *Controller) Run(ctx context.Context) error {
 	defer c.cancel()
 
 	c.reconcile(ctx)
+	if len(c.shared) > 0 {
+		go c.runSharedPools(ctx)
+	}
 
 	ticker := time.NewTicker(c.opts.ScaleDownInterval)
 	defer ticker.Stop()
@@ -315,10 +347,15 @@ func (c *Controller) getPool(id string) *pool {
 	if pl == nil {
 		pl = &pool{
 			id:        id,
-			tenantID:  id, // every pool is a dedicated one
 			c:         c,
 			pods:      make(map[string]*pod),
 			slotFreed: make(chan struct{}, 1),
+		}
+		if strings.HasPrefix(id, sharedPoolPrefix) {
+			pl.shared = true
+			pl.shares = make(map[string]share)
+		} else {
+			pl.tenantID = id
 		}
 		c.pools[id] = pl
 		go pl.dispatch()

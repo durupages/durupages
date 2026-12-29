@@ -150,6 +150,7 @@ func (c *cli) tenantSet(args []string) error {
 	g.register(fs)
 	ff.register(fs)
 	maxConcurrency := fs.Int("max-concurrency", 0, "maximum number of worker pods for this tenant")
+	pool := fs.String("pool", "", "shared worker pool that serves the tenant (empty = worker pods of its own)")
 	idleTTL := fs.Duration("idle-ttl", 0, "how long an idle worker pod is kept before scale-down")
 	cpuLimit := fs.String("cpu-limit", "", "worker pod CPU limit (k8s quantity, e.g. \"1\")")
 	memLimit := fs.String("mem-limit", "", "worker pod memory limit (k8s quantity, e.g. \"512Mi\")")
@@ -205,6 +206,9 @@ func (c *cli) tenantSet(args []string) error {
 
 	// 3. explicitly-set flags.
 	cfg := &spec.Config
+	if set["pool"] {
+		cfg.Pool = pool
+	}
 	if set["max-concurrency"] {
 		cfg.MaxConcurrency = maxConcurrency
 	}

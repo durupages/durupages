@@ -79,6 +79,9 @@ func (c *Controller) scaleDownOnce(ctx context.Context) {
 	knownNames := make(map[string]struct{})
 
 	for _, pl := range c.snapshotPools() {
+		if pl.shared {
+			continue // see runSharedPools
+		}
 		tenantObj := c.tenantConfig(ctx, pl.tenantID)
 
 		pl.mu.Lock()
@@ -157,6 +160,9 @@ func (c *Controller) scaleDownOnce(ctx context.Context) {
 	// but only after a grace so freshly-created pods (not yet listed) survive.
 	forgetOlderThan := c.now().Add(-2 * c.opts.HeartbeatInterval)
 	for _, pl := range c.snapshotPools() {
+		if pl.shared {
+			continue
+		}
 		pl.mu.Lock()
 		for name, p := range pl.pods {
 			if _, ok := listedNames[name]; ok {
@@ -197,6 +203,11 @@ func (c *Controller) leaseWatchdog() {
 	for _, d := range dead {
 		c.releaseLease(d.leaseID)
 		pl := c.getPool(d.poolID)
+		if pl.shared {
+			// The pod also serves others, and a request may take long for good
+			// reasons. Only the slot is taken back.
+			continue
+		}
 		pl.mu.Lock()
 		if p := pl.pods[d.podName]; p != nil && p.phase != phaseDraining {
 			p.phase = phaseDraining

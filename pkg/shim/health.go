@@ -17,12 +17,13 @@ type healthResponse struct {
 	LoadedPages map[string]string `json:"loadedPages"`
 }
 
-// healthMux builds the :9090 health server: /healthz, /readyz and /drain.
+// healthMux builds the :9090 health server: /healthz, /readyz, /drain and /metrics.
 func (s *Shim) healthMux() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", s.handleHealthz)
 	mux.HandleFunc("/readyz", s.handleReadyz)
 	mux.HandleFunc("/drain", s.handleDrain)
+	mux.HandleFunc("/metrics", s.handleMetrics)
 	return mux
 }
 
@@ -46,8 +47,14 @@ func (s *Shim) handleHealthz(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleReadyz reports readiness. The pod is ready as soon as the shim is
-// serving: it boots bundle-less and lazy-loads on first request.
+// serving: it boots bundle-less and lazy-loads on first request. A pod of a
+// shared pool also has to be known to the controller, so that an update does not
+// remove the pods before it while this one is of no use yet.
 func (s *Shim) handleReadyz(w http.ResponseWriter, r *http.Request) {
+	if s.opts.Pool != "" && !s.registered.Load() {
+		http.Error(w, "not registered", http.StatusServiceUnavailable)
+		return
+	}
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write([]byte("ok"))
 }

@@ -108,6 +108,9 @@ type Options struct {
 	// the controller's domain changes). Optional: when empty the field is
 	// omitted from the response.
 	PagesDomain string
+	// Pools are the shared worker pools a tenant can be put in. Naming another
+	// one is refused.
+	Pools []string
 	// TempDir is the parent directory for the temporary directory a deployment
 	// upload is extracted into. An empty value uses the os.TempDir() default.
 	//
@@ -171,6 +174,7 @@ type Server struct {
 	maxExtracted int64
 	tempDir      string
 	pagesDomain  string
+	pools        []string
 	now          func() time.Time
 
 	// logger may be nil, meaning "resolve slog.Default() per request" so that a
@@ -199,6 +203,7 @@ func New(opts Options) (*Server, error) {
 		maxExtracted: opts.MaxExtractedBytes,
 		tempDir:      opts.TempDir,
 		pagesDomain:  strings.TrimSpace(opts.PagesDomain),
+		pools:        opts.Pools,
 		now:          opts.Now,
 		logger:       opts.Logger,
 	}

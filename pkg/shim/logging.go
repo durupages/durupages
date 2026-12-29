@@ -44,6 +44,8 @@ const (
 	logMsgAssetsFailed = "shim: assets request failed"
 	logMsgTailRejected = "shim: tail collector request rejected"
 
+	logMsgLeaving        = "shim: leaving the pool"
+	logMsgLeftEarly      = "shim: leaving the pool without a clean drain"
 	logMsgTenantStopped  = "shim: idle tenant stopped"
 	logMsgTooManyTenants = "shim: more tenants running than allowed, all of them busy"
 )

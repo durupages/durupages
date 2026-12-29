@@ -25,6 +25,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -63,6 +64,10 @@ type Options struct {
 	// for pods of a shared pool.
 	MaxTenants int
 	TenantIdle time.Duration
+	// DrainTimeout is how long a pod of a shared pool goes on serving after Run's
+	// ctx ended (default 60s). It has to be shorter than the pod's termination
+	// grace period.
+	DrainTimeout time.Duration
 
 	PodName        string
 	ControllerAddr string
@@ -179,6 +184,13 @@ type Shim struct {
 	draining  bool
 	workerJWT string
 
+	// For pods of a shared pool; see leave.
+	registered   atomic.Bool
+	leaving      atomic.Bool
+	heartbeatNow chan struct{}
+	leaveSeen    chan struct{} // closed when the controller knows
+	leaveOnce    sync.Once
+
 	cancel     context.CancelFunc
 	terminated atomic.Bool
 }
@@ -211,6 +223,12 @@ func New(opts Options) (*Shim, error) {
 		tenants:    map[string]*tenant{},
 		pages:      map[string]*tenant{},
 		workerJWT:  opts.WorkerJWT,
+
+		heartbeatNow: make(chan struct{}, 1),
+		leaveSeen:    make(chan struct{}),
+	}
+	if s.opts.DrainTimeout <= 0 {
+		s.opts.DrainTimeout = time.Minute
 	}
 	if s.now == nil {
 		s.now = time.Now
@@ -239,6 +257,14 @@ func New(opts Options) (*Shim, error) {
 		s.tenants[opts.TenantID] = s.newTenant(opts.TenantID, opts.BundleDir)
 	}
 
+	if opts.Pool != "" {
+		// The volume outlives the container when it is restarted. Nothing would
+		// ever use or remove the bundles of the run before.
+		old, _ := filepath.Glob(filepath.Join(opts.BundleDir, "t-*"))
+		for _, dir := range old {
+			_ = os.RemoveAll(dir)
+		}
+	}
 	if err := os.MkdirAll(opts.BundleDir, 0o700); err != nil {
 		return nil, fmt.Errorf("shim: bundle dir: %w", err)
 	}
@@ -271,7 +297,14 @@ func (s *Shim) HealthAddr() string { return s.healthLn.Addr().String() }
 // Run starts all servers and background loops and blocks until ctx is cancelled
 // or the shim self-terminates after a sustained heartbeat outage. It always
 // tears the servers and the current runtime instance down before returning.
+//
+// A pod of a shared pool goes on serving for a while after ctx is cancelled; see
+// leave.
 func (s *Shim) Run(ctx context.Context) error {
+	stop := ctx.Done()
+	if s.opts.Pool != "" {
+		ctx = context.WithoutCancel(ctx)
+	}
 	ctx, cancel := context.WithCancel(ctx)
 	s.cancel = cancel
 	defer cancel()
@@ -313,7 +346,14 @@ func (s *Shim) Run(ctx context.Context) error {
 	wg.Add(1)
 	go func() { defer wg.Done(); s.emitter.run(ctx) }()
 
-	<-ctx.Done()
+	select {
+	case <-ctx.Done():
+	case <-stop:
+		if s.opts.Pool != "" {
+			s.leave()
+		}
+		cancel()
+	}
 
 	// Graceful shutdown.
 	shutCtx, shutCancel := context.WithTimeout(context.Background(), 5*time.Second)

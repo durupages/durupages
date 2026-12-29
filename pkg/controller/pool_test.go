@@ -21,7 +21,7 @@ func TestLeaseSeparatesTenantFromPool(t *testing.T) {
 	p := &pod{name: "p1", phase: phaseReady, endpoint: "10.0.0.1:8080", loaded: map[string]string{}}
 	pl.mu.Lock()
 	pl.pods[p.name] = p
-	reserved := pl.tryReserve("blog")
+	reserved := pl.tryReserve("acme", "blog")
 	pl.mu.Unlock()
 	if reserved != p {
 		t.Fatal("no slot reserved")

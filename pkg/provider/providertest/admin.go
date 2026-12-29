@@ -43,6 +43,7 @@ func RunAdminConformance(t *testing.T, factory func(t *testing.T) provider.Admin
 		want := provider.Tenant{
 			ID: "acme",
 			Config: provider.TenantConfig{
+				Pool:           "free",
 				MaxConcurrency: 3,
 				IdleTTL:        10 * time.Minute,
 				WorkerCPULimit: "1",

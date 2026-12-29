@@ -6,6 +6,7 @@ package adminapi
 import (
 	"errors"
 	"net/http"
+	"slices"
 
 	"github.com/durupages/durupages/pkg/binding"
 	"github.com/durupages/durupages/pkg/provider"
@@ -43,6 +44,10 @@ func (s *Server) handleUpsertTenant(w http.ResponseWriter, r *http.Request) {
 	}
 	if !validID(in.ID) {
 		writeError(w, http.StatusBadRequest, codeInvalidRequest, "invalid tenant id %q", in.ID)
+		return
+	}
+	if pool := in.Config.Pool; pool != "" && !slices.Contains(s.pools, pool) {
+		writeError(w, http.StatusBadRequest, codeInvalidRequest, "no shared pool %q is configured", pool)
 		return
 	}
 	t := in.toProvider()

@@ -55,6 +55,7 @@ type tenantJSON struct {
 
 // tenantConfigJSON is the wire representation of provider.TenantConfig.
 type tenantConfigJSON struct {
+	Pool           string            `json:"pool,omitempty"`
 	MaxConcurrency int               `json:"maxConcurrency,omitempty"`
 	IdleTTL        duration          `json:"idleTTL,omitempty"`
 	WorkerCPULimit string            `json:"workerCPULimit,omitempty"`
@@ -125,6 +126,7 @@ func toTenantJSON(t provider.Tenant) tenantJSON {
 	return tenantJSON{
 		ID: t.ID,
 		Config: tenantConfigJSON{
+			Pool:           t.Config.Pool,
 			MaxConcurrency: t.Config.MaxConcurrency,
 			IdleTTL:        duration(t.Config.IdleTTL),
 			WorkerCPULimit: t.Config.WorkerCPULimit,
@@ -140,6 +142,7 @@ func (t tenantJSON) toProvider() provider.Tenant {
 	return provider.Tenant{
 		ID: t.ID,
 		Config: provider.TenantConfig{
+			Pool:           t.Config.Pool,
 			MaxConcurrency: t.Config.MaxConcurrency,
 			IdleTTL:        time.Duration(t.Config.IdleTTL),
 			WorkerCPULimit: t.Config.WorkerCPULimit,
