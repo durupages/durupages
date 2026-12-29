@@ -15,6 +15,7 @@ package workerdruntime
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -33,6 +34,9 @@ import (
 
 // compile-time check that *Runtime satisfies the extension point.
 var _ runtime.Runtime = (*Runtime)(nil)
+
+// maxOutputLine bounds how much of one workerd output line is held in memory.
+const maxOutputLine = 1 << 20
 
 // killGrace is how long Close waits after SIGTERM before escalating to SIGKILL.
 // It is a package variable so tests can shorten it.
@@ -347,16 +351,38 @@ func writeFiles(dir string, files map[string][]byte) error {
 }
 
 // pipePrefixed copies r to w line by line, prefixing each line with "[workerd]".
-// workerd prints console output here as the page wrote it, so redact (optional)
-// has to see every line.
+// It reads until r ends no matter what the lines look like: pages can print
+// here, and workerd blocks once the pipe is full and nobody reads it. A line
+// longer than maxOutputLine is replaced by a note, not cut, because redact
+// (optional) would not recognize part of a Secret.
 func pipePrefixed(w io.Writer, r io.Reader, redact func(string) string) {
-	sc := bufio.NewScanner(r)
-	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-	for sc.Scan() {
-		line := sc.Text()
-		if redact != nil {
-			line = redact(line)
+	br := bufio.NewReaderSize(r, 64*1024)
+	var line []byte
+	size := 0 // length of the current line, including what was not kept
+	for {
+		chunk, err := br.ReadSlice('\n')
+		ended := err == nil
+		chunk = bytes.TrimSuffix(chunk, []byte("\n"))
+		size += len(chunk)
+		if size <= maxOutputLine {
+			line = append(line, chunk...)
 		}
-		fmt.Fprintf(w, "[workerd] %s\n", line)
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
+		}
+		switch {
+		case size > maxOutputLine:
+			fmt.Fprintf(w, "[workerd] (line of %d bytes omitted)\n", size)
+		case ended || size > 0:
+			text := string(bytes.TrimSuffix(line, []byte("\r")))
+			if redact != nil {
+				text = redact(text)
+			}
+			fmt.Fprintf(w, "[workerd] %s\n", text)
+		}
+		if !ended {
+			return
+		}
+		line, size = line[:0], 0
 	}
 }
