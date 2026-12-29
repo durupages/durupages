@@ -38,6 +38,9 @@ git -C "$src" apply "$PWD"/patches/*.patch
 unset "${!ANDROID_@}"
 
 args=(--config="$config" --strip=always --disk_cache="$cache")
+# CI runners may come with a remote cache. Ours refuses most uploads, and Bazel
+# logs a stack trace for each. The disk cache is enough.
+args+=(--remote_cache= --experimental_remote_downloader=)
 [[ -z "${DURUPAGES_BUILD_JOBS:-}" ]] || args+=(--jobs="$DURUPAGES_BUILD_JOBS")
 [[ -z "${DURUPAGES_BUILD_MEM_MB:-}" ]] || args+=(--local_resources=memory="$DURUPAGES_BUILD_MEM_MB")
 (cd "$src" && bazelisk --output_user_root="$work/bazel" build //src/workerd/server:workerd "${args[@]}")
