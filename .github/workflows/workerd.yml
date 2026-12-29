@@ -1,21 +1,19 @@
 # Copyright 2026 JC-Lab
 # SPDX-License-Identifier: EPL-2.0
 
-name: Build durupages-workerd
+name: Build worker image
 
-# Builds the custom workerd embedder (native/durupages-workerd) and, optionally,
-# the `worker-native` container image that bundles it. This is DELIBERATELY
-# separate from the tag-driven Release workflow: workerd is heavy to build
-# (V8 from source) and versions on its own cadence, so it is triggered manually.
+# Builds the `durupages-worker` image: the shim plus the official workerd release
+# pinned in the Dockerfile. Separate from the tag-driven Release workflow because
+# the image follows workerd's versions, so it is triggered manually.
 #
-# The image is tagged  v${WORKERD_UPSTREAM_VERSION}-duru${revision}
-# where WORKERD_UPSTREAM_VERSION comes from native/durupages-workerd/WORKERD_VERSION
-# and ${revision} is the manual input. Example: v1.20260721.1-duru1.
+# The image is tagged  v${WORKERD_VERSION}-duru${revision}, for example
+# v1.20261225.1-duru1. Start again at revision 1 after a workerd update.
 #
-# A successful push is also recorded as a git tag  worker-<version>
-# (e.g. worker-v1.20260721.1-duru1), so the commit an image was built from is
-# recoverable later. The worker- prefix keeps it clear of the release
-# workflow's tag glob, which only matches bare vMAJOR.MINOR.PATCH tags.
+# A successful push is also recorded as a git tag  worker-<version>, so the
+# commit an image was built from is recoverable later. The worker- prefix keeps
+# it clear of the release workflow's tag glob, which only matches bare
+# vMAJOR.MINOR.PATCH tags. It is not part of the image tag.
 
 on:
   workflow_dispatch:
@@ -25,13 +23,13 @@ on:
         required: true
         type: string
       push_image:
-        description: 'Build and push the worker-native image to GHCR'
+        description: 'Push the image to GHCR (off = build and test only)'
         required: false
         type: boolean
         default: true
 
 permissions:
-  contents: read
+  contents: write # the git tag
   packages: write
 
 concurrency:
@@ -39,15 +37,12 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  # Shared version/ref computation so both platform builds and the merge job
-  # agree on the exact same tag without recomputing it independently.
-  version:
-    name: compute version
+  image:
+    name: worker image
     runs-on: ubuntu-latest
-    timeout-minutes: 5
-    outputs:
-      version: ${{ steps.version.outputs.version }}
-      workerd_ref: ${{ steps.version.outputs.workerd_ref }}
+    timeout-minutes: 30
+    env:
+      REGISTRY_IMAGE: ghcr.io/${{ github.repository_owner }}/durupages-worker
     steps:
       - uses: actions/checkout@v7
 
@@ -55,6 +50,7 @@ jobs:
         id: version
         env:
           REVISION: ${{ inputs.revision }}
+          PUSH: ${{ inputs.push_image }}
         run: |
           set -euo pipefail
           # Revision must be a bare number so the tag stays well-formed.
@@ -62,265 +58,71 @@ jobs:
             echo "::error::revision '$REVISION' must be a non-negative integer"
             exit 1
           fi
-          # shellcheck disable=SC1091
-          source native/durupages-workerd/WORKERD_VERSION
-          if [ -z "${WORKERD_UPSTREAM_VERSION:-}" ]; then
-            echo "::error::WORKERD_UPSTREAM_VERSION missing from WORKERD_VERSION"
+          workerd="$(sed -n 's/^ARG WORKERD_VERSION=//p' Dockerfile)"
+          if [ -z "$workerd" ]; then
+            echo "::error::WORKERD_VERSION missing from Dockerfile"
             exit 1
           fi
-          VERSION="v${WORKERD_UPSTREAM_VERSION}-duru${REVISION}"
-          echo "Building $VERSION (workerd ref ${WORKERD_REF})"
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          echo "workerd_ref=$WORKERD_REF" >> "$GITHUB_OUTPUT"
-
-  build:
-    name: build durupages-workerd (${{ matrix.arch }})
-    needs: version
-    runs-on: ${{ matrix.runner }}
-    # V8 is compiled from source on the first run for a given (workerd ref,
-    # arch) pair; the bazel disk cache (restored below) makes later runs fast.
-    timeout-minutes: 360
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: amd64
-            runner: blacksmith-4vcpu-ubuntu-2404
-            bazelisk_asset: bazelisk-linux-amd64
-          - arch: arm64
-            runner: blacksmith-4vcpu-ubuntu-2404-arm
-            bazelisk_asset: bazelisk-linux-arm64
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Free disk space
-        # A full workerd + V8 build needs far more than the ~14 GB free on a
-        # stock runner; reclaim the large preinstalled toolchains we do not use.
-        # Removing the Android SDK also leaves ANDROID_HOME dangling — build.sh
-        # blanks it for Bazel (rules_android would otherwise fail analysis), and
-        # we clear it for the whole job here so nothing else trips over it.
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
-                      /opt/hostedtoolcache/CodeQL /usr/local/share/boost \
-                      "$AGENT_TOOLSDIRECTORY" || true
-          echo "ANDROID_HOME=" >> "$GITHUB_ENV"
-          echo "ANDROID_SDK_ROOT=" >> "$GITHUB_ENV"
-          df -h /
-
-      - name: Install build toolchain
-        run: |
-          set -euo pipefail
-          sudo apt-get update
-          # LLVM 20 explicitly (all from the Ubuntu 24.04 archive):
-          #  - workerd compiles with -stdlib=libc++, so the libc++ *dev* headers
-          #    are required or every TU fails with "'cstddef' file not found".
-          #  - We install the VERSIONED packages only and deliberately not the
-          #    unversioned `clang`/`lld`. build.sh prefers an unversioned clang
-          #    if one exists, and Ubuntu's plain `clang` is 18 without matching
-          #    libc++ — leaving it out makes build.sh pick clang-20, which is the
-          #    combination this build is verified against.
-          #  - tcl provides tclsh, needed by sqlite's build codegen.
-          sudo apt-get install -y --no-install-recommends \
-            clang-20 lld-20 libc++-20-dev libc++abi-20-dev \
-            tcl git ca-certificates
-          # bazelisk honours the repo's .bazelversion and fetches the right bazel.
-          sudo curl -fsSL -o /usr/local/bin/bazelisk \
-            "https://github.com/bazelbuild/bazelisk/releases/download/v1.29.0/${{ matrix.bazelisk_asset }}"
-          sudo chmod +x /usr/local/bin/bazelisk
-          clang-20 --version | head -1
-          bazelisk version || true
-
-      - name: Restore bazel disk cache
-        uses: actions/cache@v6
-        with:
-          # build.sh points its --disk_cache here; keyed by (arch, workerd ref)
-          # so a repin gets a fresh cache while same-ref rebuilds stay warm. The
-          # disk cache holds compiled objects and is not portable across arches.
-          # "release" names the build flags: actions/cache never overwrites a key
-          # that hit, so changing the flags needs a new key.
-          path: ~/.cache/durupages-workerd
-          key: workerd-diskcache-release-${{ matrix.arch }}-${{ needs.version.outputs.workerd_ref }}
-          restore-keys: |
-            workerd-diskcache-release-${{ matrix.arch }}-
-
-      - name: Build durupages-workerd
-        env:
-          DURUPAGES_BAZEL: bazelisk
-          # Pin the compiler: runner images ship an unversioned `clang` (18)
-          # that build.sh would otherwise prefer, and it has no matching libc++.
-          DURUPAGES_CC: clang-20
-          DURUPAGES_CXX: clang++-20
-          # Matches the Blacksmith 4vcpu runner class used for both arches.
-          DURUPAGES_BUILD_JOBS: '4'
-          DURUPAGES_BUILD_MEM_MB: '12000'
-        run: |
-          ./native/durupages-workerd/build.sh
-          ./native/durupages-workerd/bin/durupages-workerd --version
-
-      - name: Verify the binary runs on the runtime base image
-        # The binary is compiled on the runner, not in a container, so its glibc
-        # floor is the RUNNER's. Running it here only proves it works on the
-        # runner. It shipped once linked against GLIBC_2.38 into a bookworm
-        # (2.36) image and died at startup, turning every request into a 502
-        # that named no cause. Run it against the actual runtime base so an ABI
-        # mismatch fails the build instead of production. The base is read out
-        # of the Dockerfile so the two cannot drift apart.
-        run: |
-          set -euo pipefail
-          base="$(awk '/AS worker-native/ {print $2}' Dockerfile)"
-          if [ -z "$base" ]; then
-            echo "::error::could not find the worker-native base image in Dockerfile"
+          version="v${workerd}-duru${REVISION}"
+          # A revision is used once: pushing it again would replace an image that
+          # may already be deployed.
+          if [ "$PUSH" = true ] && git ls-remote --exit-code --tags origin "refs/tags/worker-${version}" >/dev/null; then
+            echo "::error::worker-${version} already exists; bump the revision"
             exit 1
           fi
-          echo "runtime base: $base"
-          docker run --rm --entrypoint /bin/sh \
-            -v "$PWD/native/durupages-workerd/bin:/durupages:ro" "$base" \
-            -c '/durupages/durupages-workerd --version'
+          echo "workerd=$workerd" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
 
-      - name: Upload binary artifact
-        uses: actions/upload-artifact@v7
+      # The arm64 image only runs `useradd` and the test below under emulation;
+      # the shim is cross-compiled.
+      - uses: docker/setup-qemu-action@v4
         with:
-          name: durupages-workerd-${{ needs.version.outputs.version }}-${{ matrix.arch }}
-          path: native/durupages-workerd/bin/durupages-workerd
-          if-no-files-found: error
-          retention-days: 14
-
-      - name: Log in to GHCR
-        if: ${{ inputs.push_image }}
-        uses: docker/login-action@v4
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Set up Buildx
-        if: ${{ inputs.push_image }}
-        uses: docker/setup-buildx-action@v4
-
-      - name: Build & push worker-native image (${{ matrix.arch }}, by digest)
-        if: ${{ inputs.push_image }}
-        id: build_image
-        uses: docker/build-push-action@v7
-        with:
-          context: .
-          file: ./Dockerfile
-          target: worker-native
-          platforms: linux/${{ matrix.arch }}
-          outputs: type=image,name=ghcr.io/${{ github.repository_owner }}/durupages-worker,push-by-digest=true,name-canonical=true,push=true
-          labels: |
-            org.opencontainers.image.title=durupages-worker
-            org.opencontainers.image.description=DuruPages worker (shim + durupages-workerd)
-            org.opencontainers.image.version=${{ needs.version.outputs.version }}
-            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
-            org.opencontainers.image.revision=${{ github.sha }}
-
-      - name: Export digest
-        if: ${{ inputs.push_image }}
-        run: |
-          mkdir -p "${{ runner.temp }}/digests"
-          digest="${{ steps.build_image.outputs.digest }}"
-          touch "${{ runner.temp }}/digests/${digest#sha256:}"
-
-      - name: Upload digest
-        if: ${{ inputs.push_image }}
-        uses: actions/upload-artifact@v7
-        with:
-          name: digests-${{ matrix.arch }}
-          path: ${{ runner.temp }}/digests/*
-          if-no-files-found: error
-          retention-days: 1
-
-  merge:
-    name: merge worker-native image
-    if: ${{ inputs.push_image }}
-    needs: [version, build]
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    env:
-      REGISTRY_IMAGE: ghcr.io/${{ github.repository_owner }}/durupages-worker
-    steps:
-      - name: Download digests
-        uses: actions/download-artifact@v8
-        with:
-          path: ${{ runner.temp }}/digests
-          pattern: digests-*
-          merge-multiple: true
+          platforms: arm64
 
       - uses: docker/setup-buildx-action@v4
 
+      - name: Build and test each platform
+        # Starts the binary on the image's own base: a missing or too old library
+        # would otherwise show up only as failing requests in production.
+        run: |
+          set -euo pipefail
+          for arch in amd64 arm64; do
+            docker buildx build --target worker --platform "linux/$arch" --load -t "worker:$arch" .
+            docker run --rm --platform "linux/$arch" --entrypoint /usr/local/bin/workerd "worker:$arch" --version
+          done
+
       - name: Log in to GHCR
+        if: ${{ inputs.push_image }}
         uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Create manifest list and push
-        working-directory: ${{ runner.temp }}/digests
-        run: |
-          docker buildx imagetools create \
-            -t "${REGISTRY_IMAGE}:${{ needs.version.outputs.version }}" \
-            $(printf "${REGISTRY_IMAGE}@sha256:%s " *)
+      - name: Push
+        if: ${{ inputs.push_image }}
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          target: worker
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ env.REGISTRY_IMAGE }}:${{ steps.version.outputs.version }}
+          labels: |
+            org.opencontainers.image.title=durupages-worker
+            org.opencontainers.image.description=DuruPages worker (shim + workerd ${{ steps.version.outputs.workerd }})
+            org.opencontainers.image.version=${{ steps.version.outputs.version }}
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
 
-      - name: Inspect image
-        run: docker buildx imagetools inspect "${REGISTRY_IMAGE}:${{ needs.version.outputs.version }}"
-
-  # Tagging rides along here instead of in a job of its own: a separate job pays
-  # a runner spin-up for what is a handful of git commands, and this job already
-  # waits on exactly the same things.
-  summary:
-    name: summary
-    needs: [version, build, merge]
-    if: ${{ !cancelled() && needs.build.result == 'success' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@v7
-
-      # Record which commit the published image was built from. This job runs
-      # even when merge did not (that is what makes it a summary), so the tag is
-      # gated on the publish having actually succeeded: a push_image=false run
-      # is a build check, and a failed merge published nothing. Neither may
-      # leave a release marker behind.
       - name: Create and push tag
-        id: tag
-        if: ${{ inputs.push_image && needs.merge.result == 'success' }}
+        if: ${{ inputs.push_image }}
         env:
-          TAG: worker-${{ needs.version.outputs.version }}
-          WORKERD_REF: ${{ needs.version.outputs.workerd_ref }}
+          TAG: worker-${{ steps.version.outputs.version }}
         run: |
           set -euo pipefail
-          # A revision is meant to be used once. If the tag is already taken the
-          # merge job has just overwritten someone else's image tag, so say so
-          # rather than moving the tag and hiding it.
-          if git ls-remote --exit-code --tags origin "refs/tags/${TAG}" >/dev/null 2>&1; then
-            echo "::error::tag ${TAG} already exists; bump the revision input instead of reusing it"
-            exit 1
-          fi
           git -c user.name='github-actions[bot]' \
               -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
-              tag -a "${TAG}" -m "durupages-workerd ${TAG#worker-} (workerd ref ${WORKERD_REF})"
-          git push origin "refs/tags/${TAG}"
-          echo "tagged ${GITHUB_SHA} as ${TAG}"
-
-      - name: Summary
-        if: ${{ !cancelled() }}
-        run: |
-          {
-            echo "## durupages-workerd ${{ needs.version.outputs.version }}"
-            echo ""
-            echo "- workerd ref: \`${{ needs.version.outputs.workerd_ref }}\`"
-            echo "- binary artifacts: durupages-workerd-${{ needs.version.outputs.version }}-amd64, -arm64"
-            if [ "${{ inputs.push_image }}" != "true" ]; then
-              echo "- image: not pushed (push_image=false)"
-              echo "- git tag: not created (push_image=false)"
-            elif [ "${{ needs.merge.result }}" != "success" ]; then
-              echo "- image: publish failed (merge: ${{ needs.merge.result }})"
-              echo "- git tag: not created"
-            else
-              echo "- image: \`ghcr.io/${{ github.repository_owner }}/durupages-worker:${{ needs.version.outputs.version }}\` (linux/amd64, linux/arm64)"
-              echo "- git tag: \`worker-${{ needs.version.outputs.version }}\` on \`${GITHUB_SHA}\`"
-            fi
-          } >> "$GITHUB_STEP_SUMMARY"
+              tag -a "$TAG" -m "durupages-worker ${TAG#worker-}"
+          git push origin "refs/tags/$TAG"
+          echo "Pushed \`${REGISTRY_IMAGE}:${TAG#worker-}\` from \`${GITHUB_SHA}\`" >> "$GITHUB_STEP_SUMMARY"

@@ -4,6 +4,7 @@
 package main
 
 import (
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -252,5 +253,17 @@ func TestParseConfigRequiredFlags(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "--hub-advertise-addr") {
 		t.Fatalf("error does not name the flag: %v", err)
+	}
+}
+
+func TestParseConfigIsolateHeapLimit(t *testing.T) {
+	for value, ok := range map[string]bool{"0": true, "128": true, "3584": true, "3585": false, "-1": false} {
+		cfg, err := parseConfig(requiredArgs("--worker-isolate-heap-limit-mb="+value), noEnv)
+		if (err == nil) != ok {
+			t.Errorf("%s: err = %v, want ok = %v", value, err, ok)
+		}
+		if ok && strconv.FormatInt(cfg.heapLimitMB, 10) != value {
+			t.Errorf("%s: heapLimitMB = %d", value, cfg.heapLimitMB)
+		}
 	}
 }

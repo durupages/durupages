@@ -19,8 +19,7 @@ type RequestUsage struct {
 	WorkerPod    string        `json:"workerPod"`
 	Timestamp    time.Time     `json:"timestamp"`
 	WallTime     time.Duration `json:"wallTimeNs"`
-	// CPUTime is measured by durupages-workerd (V8 level); 0 when running on
-	// a stock workerd binary which hardcodes trace cpuTime to 0.
+	// CPUTime is 0 for now: workerd does not report it in its traces.
 	CPUTime    time.Duration `json:"cpuTimeNs"`
 	Event      Event         `json:"event"`
 	Logs       []LogEntry    `json:"logs,omitempty"`

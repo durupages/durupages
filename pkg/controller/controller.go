@@ -110,6 +110,9 @@ type Options struct {
 	BundleMinIdle       string
 	BundleCacheMaxBytes string
 	BundleSweepInterval string
+	// IsolateHeapLimitMB, when positive, is propagated to worker pods as
+	// DURUPAGES_ISOLATE_HEAP_LIMIT_MB: the memory cap of each page.
+	IsolateHeapLimitMB int
 
 	// ScaleDownInterval is the scale-down / reconcile loop period (default 30s).
 	ScaleDownInterval time.Duration

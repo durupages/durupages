@@ -69,7 +69,7 @@ func goldenSpec(t *testing.T) runtime.InstanceSpec {
 
 func TestGenerateConfigGolden(t *testing.T) {
 	spec := goldenSpec(t)
-	gen, err := generateConfig(spec, 8788)
+	gen, err := generateConfig(spec, 8788, 128)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -105,14 +105,14 @@ func TestGenerateConfigBindingsGolden(t *testing.T) {
 		{Name: "CACHE", Type: binding.TypeTCP, Address: "10.0.0.7:6379"},
 		{Name: "API", Type: binding.TypeHTTP, Address: "api.internal:8080"},
 	}
-	gen, err := generateConfig(spec, 8788)
+	gen, err := generateConfig(spec, 8788, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
 	checkGolden(t, "config-bindings.capnp.golden", gen.Capnp)
 
 	spec.Pages[0].Bindings[0].PasswordSecret = "NOPE"
-	if _, err := generateConfig(spec, 8788); err == nil {
+	if _, err := generateConfig(spec, 8788, 0); err == nil {
 		t.Error("an invalid binding was rendered")
 	}
 }
@@ -121,11 +121,11 @@ func TestGenerateConfigBindingsGolden(t *testing.T) {
 // byte-identical (binding/route ordering is stable).
 func TestGenerateConfigDeterministic(t *testing.T) {
 	spec := goldenSpec(t)
-	a, err := generateConfig(spec, 9000)
+	a, err := generateConfig(spec, 9000, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	b, err := generateConfig(spec, 9000)
+	b, err := generateConfig(spec, 9000, 0)
 	if err != nil {
 		t.Fatal(err)
 	}

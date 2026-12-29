@@ -51,6 +51,7 @@ const config :Workerd.Config = (
           ( name = "TOKEN", text = "s3cr3t-value" ),
           ( name = "ASSETS", service = "assets_0" )
         ],
+        limits = ( memoryMb = 128 ),
         tails = ["tailworker"]
       )
     ),
@@ -76,6 +77,7 @@ const config :Workerd.Config = (
           ( name = "STORE", text = "main" ),
           ( name = "ASSETS", service = "assets_1" )
         ],
+        limits = ( memoryMb = 128 ),
         tails = ["tailworker"]
       )
     ),

@@ -157,6 +157,10 @@ spec:
               value: {{ .Values.worker.cpuLimit | quote }}
             - name: DURUPAGES_WORKER_MEM_LIMIT
               value: {{ .Values.worker.memLimit | quote }}
+            {{- with .Values.worker.isolateHeapLimitMb }}
+            - name: DURUPAGES_ISOLATE_HEAP_LIMIT_MB
+              value: {{ . | quote }}
+            {{- end }}
             {{- with .Values.worker.bundleMinIdle }}
             - name: DURUPAGES_BUNDLE_MIN_IDLE
               value: {{ . | quote }}

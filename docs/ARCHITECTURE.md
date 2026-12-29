@@ -4,7 +4,7 @@ DuruPages 는 Cloudflare Workerd 를 활용하여 Cloudflare Pages 의 기능(St
 어디서든 self-hosting 할 수 있게 해주는 플랫폼입니다.
 **wrangler 로 빌드/배포되는 Cloudflare Pages 프로젝트 구조를 그대로 사용할 수 있는 것**을 호환성 목표로 합니다.
 
-- Worker engine: [workerd](https://github.com/cloudflare/workerd) (자체 임베더 durupages-workerd — 6.6)
+- Worker engine: [workerd](https://github.com/cloudflare/workerd) (공식 릴리스 — 6.6)
 - Language: Go
 - Worker 구동 환경: Kubernetes
 - 기본 구현체: Storage = S3, PageProvider = PostgreSQL, Queue = in-memory
@@ -35,7 +35,7 @@ flowchart LR
         Controller["durupages-controller (replicas = 1)<br/>queue 관리 · pod 관리<br/>autoscaling · reconcile"]
         Hub["durupages-hub (replicas ≥ 1)<br/>① tenant-scoped 번들 배포 (캐시)<br/>② request 사용량·로그 수집"]
         subgraph Worker["durupages-worker (tenant 별 0..N, 임시 Pod, 단일 컨테이너)"]
-            Shim["shim (PID 1)<br/>└ durupages-workerd<br/>(로드된 page worker 들)"]
+            Shim["shim (PID 1)<br/>└ workerd<br/>(로드된 page worker 들)"]
         end
     end
 
@@ -62,7 +62,7 @@ flowchart LR
 | durupages-controller | 1 | Control plane. 요청 queue, worker pod 생명주기 관리, autoscaling(Scaler 인터페이스 — 4.4), reconcile. 선택적으로 **admin API**(별도 포트, 14장) 제공 |
 | durupages-router | >= 1 | Data plane 입구. host → page/tenant 라우팅, static resource 직접 서빙(LRU 캐시), `_redirects`/`_headers` 적용, dynamic 요청 proxy |
 | durupages-hub | >= 1 | **worker 지원 서비스** (필수). ① worker pod 에 대한 **tenant-scoped 번들 배포** — Storage 자격증명은 hub 만 보유하고, pod 는 자기 tenant 의 번들만 받을 수 있음 (디스크 캐시로 cold start 가속) ② request 별 사용량·로그·예외 수집 (9장. 로깅 파이프라인은 선택 — 비활성 시 shim 이 pod log 로만 출력) |
-| durupages-worker | **tenant 별** 0..N | 짧은 주기의 임시 Pod (단일 컨테이너: shim + durupages-workerd). **해당 tenant 의 page worker 들을 lazy loading 으로 실행.** 다른 tenant 로 재사용 금지 |
+| durupages-worker | **tenant 별** 0..N | 짧은 주기의 임시 Pod (단일 컨테이너: shim + workerd). **해당 tenant 의 page worker 들을 lazy loading 으로 실행.** 다른 tenant 로 재사용 금지 |
 
 ### 신뢰 경계 (Trust Boundary)
 
@@ -480,7 +480,7 @@ type MetricsSource interface {
 ```
 
 - 기본 구현 `pkg/runtime/workerdruntime`: config.capnp 와 entry dispatcher worker 생성,
-  durupages-workerd 프로세스 spawn(env 정리·별도 uid), tail collector 로 `MetricsSource` 제공.
+  workerd 프로세스 spawn(env 정리·별도 uid), tail collector 로 `MetricsSource` 제공.
 - 요청 라우팅 헤더(`X-DuruPages-Page`), 번들 디렉토리 구조, 사용량 이벤트 스키마는 runtime 중립
   계약으로 고정되어 있어, 새 runtime 은 이 인터페이스만 구현하면 됩니다.
 
@@ -635,7 +635,7 @@ flowchart TB
         subgraph Main["container: durupages-worker (shim = PID 1)"]
             direction TB
             Shim["shim<br/>:8080 요청 수신 (lease 검증, X-DuruPages-Page)<br/>:8081 env.ASSETS asset 서비스 (page 식별 헤더)<br/>:8082 tail collector (workerd trace 수신, loopback)<br/>:9090 healthz / readyz / drain (controller 전용)<br/>번들 lazy load · workerd graceful swap (6.3)<br/>request 별 사용량·로그 수집 → hub 전송"]
-            subgraph Workerd["durupages-workerd (자식 프로세스, env 정리·별도 uid, 6.6)"]
+            subgraph Workerd["workerd (자식 프로세스, env 정리·별도 uid, 6.6)"]
                 direction TB
                 Entry["entry dispatcher worker (신뢰 코드, 생성됨)<br/>X-DuruPages-Page → service binding 선택"]
                 P1["worker: page 'blog'<br/>(V8 isolate, 신뢰 불가)"]
@@ -825,46 +825,22 @@ controller 는 상태의 원천을 "k8s 의 실제 pod 목록 + shim 의 자기 
    (외부화된 Queue 구현을 쓰면 대기 항목이 보존되어 재연결 후 이어집니다)
 4. 보조 안전장치: shim 은 controller heartbeat 부재 5분 후 self-terminate → controller 가 영영 돌아오지 않아도 고아 pod 이 남지 않음.
 
-### 6.6 durupages-workerd — 커스텀 workerd 임베더 (필수 구현)
+### 6.6 workerd 와 리소스 제한
 
-worker pod 에서 실행하는 workerd 는 **공식 배포 바이너리가 아니라, workerd 를 라이브러리로 임베드한
-자체 바이너리(durupages-workerd)** 입니다. 이는 선택이 아니라 **필수**입니다 — 아래 분석·실측으로
-확인했듯 기본 바이너리로는 CPU 계측과 리소스 제한이 모두 불가능하기 때문입니다.
+worker 이미지는 **공식 workerd 릴리스**를 그대로 사용합니다. 버전은 `Dockerfile` 의 `WORKERD_VERSION` 한 곳에서만
+정하고, e2e·CI·이미지 빌드 워크플로가 모두 이 값을 따릅니다. 버전을 올릴 때는 이 값을 바꾸고 "Build worker image"
+워크플로를 revision 1 로 실행합니다.
 
-**검증 결과 (소스 분석 + 로컬 실측):**
-
-1. 소스 분석 — 전체 코드베이스에서 trace 의 `cpuTime` 을 쓰는 곳은 `WorkerTracer::setOutcome`
-   ([io/tracer.c++:398](https://github.com/cloudflare/workerd/blob/main/src/workerd/io/tracer.c%2B%2B))
-   하나이며, 이를 호출하는 곳은 workerd server 에서 `RequestObserverWithTracer` 소멸자
-   ([server/server.c++](https://github.com/cloudflare/workerd/blob/main/src/workerd/server/server.c%2B%2B))
-   가 유일한데 `setOutcome(outcome, 0ms, 0ms)` 로 **0 을 하드코딩**합니다.
-   이 observer 는 `tails` 가 구성된 모든 worker 에 사용되는 유일한 RequestObserver 이며, 다른 경로에서
-   cpuTime 을 채우는 코드는 없습니다. 제한 쪽도 동일: isolate 수준은 `NullIsolateLimitEnforcer`
-   ("enforces no limits"), 요청 수준은 "No limits are enforced" 주석의 no-op `LimitEnforcer` 입니다.
-2. 로컬 실측 — workerd 2026-07-21 릴리스에 tail worker 를 연결하고 요청당 CPU 를 100ms 소모시킨 결과,
-   tail 이벤트의 `cpuTime: 0, wallTime: 0` 확인. 반면 `event`(url/method/response.status),
-   `logs`(level/message/timestamp), `exceptions`, `outcome` 은 정상 수집됨.
-
-**durupages-workerd 가 실구현하는 인터페이스와 현황** (구현체·패치·빌드는
-[native/durupages-workerd/](../native/durupages-workerd/)):
-
-| 구현 대상 | 상태 | 목적 |
+| 항목 | 상태 | 내용 |
 |---|---|---|
-| `IsolateLimitEnforcer` ([io/limit-enforcer.h](https://github.com/cloudflare/workerd/blob/main/src/workerd/io/limit-enforcer.h)) | **구현·실측 완료** | `DuruIsolateLimitEnforcer`: `getCreateParams()` 의 `ResourceConstraints` 로 isolate(page worker) 별 old-gen heap 상한, `customizeIsolate()` 의 near-heap 콜백에서 한도 근접 시 `Isolate::TerminateExecution()` 으로 해당 요청만 중단하고 isolate 를 condemn. `DURUPAGES_ISOLATE_HEAP_LIMIT_MB` (0=stock no-limit) |
-| 요청 수준 `LimitEnforcer` | 미구현(후속) | `enterJs()`/`exitJs()` 에서 thread CPU clock 으로 요청별 CPU 시간 누적, page 설정의 CPU 제한 초과 시 `getLimitsExceeded()` 로 요청 중단 |
-| `RequestObserver` | 미구현(후속) | 요청 종료 시 실측 cpuTime/wallTime 으로 `WorkerTracer::setOutcome()` 호출 → **tail 이벤트의 cpuTime/wallTime 이 실제 값**이 됨 |
+| isolate(page) 별 메모리 제한 | 동작 | `DURUPAGES_ISOLATE_HEAP_LIMIT_MB` 를 workerd 설정의 `Worker.limits.memoryMb` 로 넘깁니다. JS heap 과 외부 메모리(ArrayBuffer, Wasm)를 합산하고, 초과하면 해당 page 의 요청만 실패한 뒤 isolate 를 새로 시작합니다. 같은 pod 의 다른 page 는 영향을 받지 않습니다 |
+| 요청별 CPU 시간 계측 | 미지원 | workerd 가 trace 의 cpuTime/wallTime 을 0 으로 보고합니다. `RequestUsage.CPUTime` 도 0 입니다 |
+| 요청별 CPU 시간 제한 | 미지원 | workerd 서버의 요청 `LimitEnforcer` 는 메모리 초과만 검사합니다. 한 요청이 CPU 를 오래 쓰면 같은 workerd 의 다른 요청도 기다립니다 |
 
-- **heap limit 실측**: old-gen 을 채우는 worker 로 검증했습니다. 한도 미설정 시 stock 처럼 할당 성공,
-  `=64` 설정 시 힙이 억제되고 요청은 실패하되 **workerd 프로세스는 abort 없이 생존**(한 page 의 폭주가
-  pod 전체나 타 테넌트 isolate 에 영향 주지 않음). near-heap 콜백이 한도 고정값을 반환하면 V8 가
-  fatal OOM → 프로세스 abort 하므로 대신 `TerminateExecution()` + headroom 으로 처리합니다.
-- CPU 계측/제한은 V8 isolate 가 single-thread(isolate lock 직렬화)라 `enterJs`/`exitJs` 구간의 thread
-  CPU 델타를 IoContext(요청)별로 귀속하면 정확하지만, IoContext ↔ observer 상관이 필요한 더 큰 패치라
-  후속 작업입니다. 그 전까지 tail 의 cpuTime 은 0 으로 기록됩니다.
-- 구현 형태: workerd 를 fork 하지 않고 **pinned 리비전 clone + 최소 패치 + 추가 소스**로 빌드합니다
-  (server.c++ 의 `NullIsolateLimitEnforcer` 생성부만 교체 + `:server` 타겟에 소스 추가). Bazel(bazelisk)
-  + clang 툴체인.
-- cgroup 등 OS 계층 계측은 사용하지 않습니다 — 계측·제한 모두 workerd(V8) 수준에서 수행합니다.
+- 제한이 없으면(기본값) 메모리가 바닥난 page 가 workerd 프로세스 전체를 종료시킬 수 있습니다. 운영에서는 pod 메모리
+  제한보다 작은 값을 설정하세요.
+- 이전에는 메모리 제한을 위해 workerd 를 패치해 직접 빌드했습니다. 2026-12 릴리스가 같은 기능을 제공하므로 없앴습니다.
+  CPU 계측이나 제한을 위해 다시 직접 빌드해야 한다면 git 기록의 `native/durupages-workerd` 를 참고하세요.
 
 ---
 
@@ -926,7 +902,7 @@ worker 에서 동작하는 코드는 신뢰할 수 없으므로 다중 방어선
 | Secret 값의 로그 유출 | page 의 `Secret` 값이 console 로그·예외 메시지/스택·이벤트에 나타나면 **shim 이 이벤트 생성 시점에 자동 redaction** — hub 전송·pod log 양쪽 경로 모두 적용 (9.4) |
 | k8s API 접근 | `automountServiceAccountToken: false`, 권한 없는 전용 ServiceAccount |
 | 클러스터 내부망 접근 | NetworkPolicy: worker pod 의 egress 는 외부 인터넷(및 DNS) + **controller·hub 로만** 허용, cluster CIDR 나머지 / metadata endpoint(169.254.169.254) / router·DB·Storage 로의 접근 차단. ingress 는 router·controller 에서만 허용 |
-| 리소스 남용 | **workerd 기본 바이너리는 리소스 제한을 걸지 않습니다** — standalone 서버는 `NullIsolateLimitEnforcer`("enforces no limits") 와 no-op 요청 `LimitEnforcer` 를 사용해 isolate heap/CPU 제한이 모두 비활성임을 소스와 로컬 실행으로 확인 (6.6 참조). 따라서 durupages 는 **자체 임베더(durupages-workerd)에 `IsolateLimitEnforcer` 를 실구현**하여 isolate(page) 별 heap limit 을 workerd 수준에서 강제합니다(구현·실측 완료). 요청당 CPU 시간 제한은 후속 패치입니다. pod resources limits 와 shim 의 `RequestTimeout`(초과 시 응답 중단 + workerd 교체)은 2차 방어선입니다 |
+| 리소스 남용 | page 별 메모리는 workerd 의 isolate 메모리 제한으로 막습니다(6.6, 기본값은 제한 없음). 요청당 CPU 시간 제한은 아직 없습니다. pod resources limits 가 2차 방어선입니다. `RequestTimeout` 은 lease 의 deadline 으로 전달되지만 router 와 shim 이 아직 강제하지 않습니다 |
 | 컨테이너 탈출 | `runAsNonRoot`, `readOnlyRootFilesystem`(bundle emptyDir 만 rw), `allowPrivilegeEscalation: false`, seccompProfile `RuntimeDefault`, 모든 capabilities drop. (권장: 노드 지원 시 gVisor/kata RuntimeClass 옵션 제공) |
 | lease 없는 직접 호출 | shim 이 `X-DuruPages-Lease` 서명 검증 후에만 workerd 로 전달. entry dispatcher 의 page 선택은 신뢰되는 shim 이 설정한 `X-DuruPages-Page` 헤더만 사용 (외부 유입 헤더는 제거). ASSETS 포트(:8081)는 workerd loopback 에만 바인딩 |
 
@@ -957,7 +933,7 @@ type RequestUsage struct {
     WorkerPod    string
     Timestamp    time.Time     // 요청 시작 시각
     WallTime     time.Duration // 요청 시작 → 응답 완료
-    CPUTime      time.Duration // 요청이 소비한 CPU 시간 (durupages-workerd 실측, 아래 참조)
+    CPUTime      time.Duration // 요청이 소비한 CPU 시간 (현재 0, 아래 참조)
     Event        Event
     Logs         []LogEntry    // worker 코드의 console.* 출력
     Exceptions   []Exception   // uncaught exception
@@ -994,7 +970,7 @@ type Exception struct {
 |---|---|
 | Timestamp, WallTime, Event | shim 의 proxy 계층 (:8080) 에서 요청/응답을 통과시키며 기록. PageID 는 lease 의 `X-DuruPages-Page` 로 확정 |
 | Logs, Exceptions | workerd **tail 스트림** ([api/trace.h](https://github.com/cloudflare/workerd/blob/main/src/workerd/api/trace.h) 의 `TraceItem`): 번들 생성 시 신뢰되는 내장 tail worker 를 추가하고 **각 page worker** 의 `tails` 로 연결. tail worker 는 TraceItem 의 `logs`(`TraceLog{timestamp, level, message}`), `exceptions`(`TraceException{timestamp, name, message, stack}`), `outcome`, `event`(`FetchEventInfo` — url/method/headers, `FetchResponseInfo` — status)를 shim 의 tail collector(:8082, loopback 전용)로 전달 → shim 이 요청과 상관. Event 는 proxy 계층 값을 우선 사용하고 trace 는 검증용 |
-| CPUTime | **workerd(tail trace) 에서 수집** — 단, 공식 workerd 바이너리는 trace 의 cpuTime/wallTime 을 0 으로 하드코딩하므로(소스 분석 + 로컬 실측으로 확인, 6.6), durupages-workerd 임베더가 `LimitEnforcer`/`RequestObserver` 실구현으로 요청별 thread CPU 시간을 측정해 `setOutcome()` 에 실측값을 채웁니다. V8 의 JS 실행은 isolate lock 으로 직렬화되므로 동시 요청이 많아도 요청별 귀속이 정확합니다. OS(cgroup) 계층 계측은 사용하지 않습니다 |
+| CPUTime | 현재 항상 0 입니다. workerd 가 tail trace 의 cpuTime 을 0 으로 보고하기 때문입니다 (6.6). OS(cgroup) 계층 계측은 사용하지 않습니다 |
 
 - 요청과 무관한 workerd 프로세스 레벨 stdout/stderr(기동 로그 등)는 shim 이 child pipe 로 캡처해
   자신의 stderr 로 이어써서 **pod log** 로 남깁니다 (RequestUsage 에는 포함하지 않음). workerd 는 page 의
@@ -1077,7 +1053,7 @@ type LogSink interface {
 | pod 당 최대 동시 처리 수 (hard cap) | `--max-concurrency-per-pod` | 256 |
 | pod 당 목표 동시성 (scale-up 기준) | `--target-concurrency-per-pod` | 32 |
 | tenant 기본 idle TTL | `--default-idle-ttl` | 60s |
-| worker 이미지 (shim + durupages-workerd) | `--worker-image` | 릴리즈 이미지 |
+| worker 이미지 (shim + workerd) | `--worker-image` | 릴리즈 이미지 |
 | worker namespace | `--worker-namespace` | `durupages-workers` |
 | hub 주소 (shim 에 전파; 스킴 필수) | `--hub-advertise-addr` | - |
 | hub 로그 주소 (설정 시 로깅 활성화, worker 로 전파) | `--hub-log-advertise-addr` | - (미설정 = pod log 모드) |
@@ -1119,8 +1095,8 @@ worker pod 의 설정은 controller 가 pod 생성 시 env 로 주입합니다 (
 | deployment LRU 축출 최소 idle 시간 (6.3) | `DURUPAGES_BUNDLE_MIN_IDLE` | `1h` |
 | 번들 디스크 상한 (초과 시 LRU 축출 시도) | `DURUPAGES_BUNDLE_CACHE_MAX_BYTES` | `2GiB` |
 | LRU sweep 주기 | `DURUPAGES_BUNDLE_SWEEP_INTERVAL` | `5m` |
-| isolate old-gen heap 상한 (durupages-workerd, 6.6) | `DURUPAGES_ISOLATE_HEAP_LIMIT_MB` | 0 (미설정=stock no-limit) |
-| workerd 바이너리 경로 | `DURUPAGES_WORKERD_BIN` | `workerd` (프로덕션은 durupages-workerd) |
+| page 별 메모리 상한 MiB (6.6) | `DURUPAGES_ISOLATE_HEAP_LIMIT_MB` (controller `--worker-isolate-heap-limit-mb`) | 0 (제한 없음) |
+| workerd 바이너리 경로 | `DURUPAGES_WORKERD_BIN` | `workerd` |
 | hub 주소 / controller 주소 / worker JWT | `DURUPAGES_HUB_ADDR` 등 | controller 가 자동 주입 |
 
 tenant 별 설정(`TenantConfig`)과 page 별 설정(`PageConfig`)은 PageProvider 가 제공하며
@@ -1138,8 +1114,6 @@ durupages/
 │   ├── durupages-router/
 │   ├── durupages-worker-shim/    # worker 컨테이너 PID1 (tail worker JS · entry dispatcher 생성기 내장)
 │   └── durupages-hub/            # hub: 번들 배포 + 로깅 (기본 조립: S3 + stdout LogSink. DB 종속성 없음)
-├── native/
-│   └── durupages-workerd/        # 커스텀 workerd 임베더 (C++/Bazel, workerd 서브모듈 — 6.6 참조)
 ├── pkg/
 │   ├── controller/               # 라이브러리로 공개 (커스텀 controller 조립용)
 │   │   ├── dispatcher/           # slot / lease 관리, queue ↔ slot 연결 (tenant 단위, page 로드 인지 배정)
@@ -1148,7 +1122,7 @@ durupages/
 │   ├── scaler/                   # Scaler 인터페이스 (4.4)
 │   │   └── defaultscaler/        # 기본 구현 (6.4 알고리즘)
 │   ├── runtime/                  # Runtime 인터페이스 (4.5) — runtime 교체 지점
-│   │   └── workerdruntime/       # 기본 구현: config.capnp 생성 + durupages-workerd 프로세스 관리
+│   │   └── workerdruntime/       # 기본 구현: config.capnp 생성 + workerd 프로세스 관리
 │   ├── shim/                     # worker shim 라이브러리: lazy loader, LRU 축출, graceful swap (runtime 중립)
 │   ├── hub/                      # hub 라이브러리: 번들 서버(캐시), LogSink 인터페이스, ingest 서버
 │   │   └── stdoutsink/           # 기본 LogSink 구현
@@ -1204,7 +1178,7 @@ services:
     build: { target: hub }
 ```
 
-- worker 이미지(shim + durupages-workerd)는 `k3s ctr images import` 로 k3s 에 미리 로드합니다.
+- worker 이미지(shim + workerd)는 `k3s ctr images import` 로 k3s 에 미리 로드합니다.
 - controller/router/hub 는 compose 컨테이너로 띄우되 k3s 의 kubeconfig 를 공유해 pod 를 제어합니다.
   (worker pod ↔ router/hub 간 통신을 위해 k3s 네트워크로의 라우팅 또는 NodePort 노출을 구성)
 - Helm Chart 검증용 변형: controller/router/hub 를 compose 대신 **chart 로 k3s 안에 `helm install`**
@@ -1237,7 +1211,7 @@ services:
 8. **special file 파싱은 업로드 시점** — `_redirects`/`_headers`/`_routes.json` 은 업로드 시 파싱·검증되어 manifest 에 구조화 저장됩니다. 런타임 파싱 비용 제거 + 배포 시 문법 오류를 조기 발견합니다.
 9. **workerd 의 다중 요청 처리를 최대 활용 (`maxConcurrencyPerPod` 기본 256 / `targetConcurrencyPerPod` 기본 32)** — hard cap 과 scale-up 목표를 분리해, burst 는 기존 pod 이 cold start 대기 없이 즉시 흡수하고 지속 수요는 pod 당 부하가 target 으로 수렴하도록 pod 를 늘립니다 (6.4). `MaxConcurrency` 는 "tenant 의 최대 pod 개수" 입니다. 요청별 CPU 계측은 isolate lock 직렬화 특성 덕분에 동시성과 무관하게 정확합니다 (6.6).
 10. **사용량·로그 경로를 control plane 에서 분리** — request 별 이벤트(로그 포함)는 트래픽에 비례해 커지므로 controller 를 경유하면 queue/scaling 처리가 영향을 받습니다. hub(수평 확장 가능)로 shim/router 가 직접 전송하고, controller 는 사용량·로그를 일절 다루지 않습니다. 로깅 비활성 시에는 동일 스키마의 JSON Lines 를 pod log 로만 남겨 zero-dependency 로 동작합니다.
-11. **커스텀 workerd 임베더(durupages-workerd) 필수** — 공식 workerd 바이너리는 `NullIsolateLimitEnforcer`/no-op `LimitEnforcer` 로 리소스 제한이 없고 tail trace 의 cpuTime/wallTime 도 0 하드코딩임을 소스 분석과 로컬 실측으로 확인했습니다 (6.6). 계측·제한을 cgroup 등 OS 계층이 아닌 workerd(V8) 수준에서 수행하기 위해 `IsolateLimitEnforcer`·`LimitEnforcer`·`RequestObserver` 를 실구현한 자체 임베더를 빌드합니다. 유지비용(workerd 버전 추적)은 인터페이스 구현체 주입으로 patch 면적을 최소화해 관리합니다.
+11. **공식 workerd 사용** — 처음에는 isolate 메모리 제한이 없어 workerd 를 직접 빌드했지만, 공식 릴리스가 이 기능을 제공하면서 그만두었습니다. 버전 갱신이 몇 시간의 V8 빌드 없이 `Dockerfile` 한 줄로 끝납니다. 요청별 CPU 계측·제한은 공식 릴리스에 없으므로 아직 지원하지 않습니다 (6.6).
 12. **memory 는 request 단위로 계측하지 않음** — V8 isolate 특성상 GC/힙 공유 때문에 요청별 메모리 귀속이 무의미에 가깝고, workerd 도 이를 제공하지 않습니다. 메모리는 isolate heap limit(6.6)과 pod resources limit 로 제한만 하며 과금 계측 대상에서 제외합니다.
 13. **scale 판단을 Scaler 인터페이스로 분리** — scale-up/down 정책(4.4)을 Queue/Storage/PageProvider 와 같은 급의 교체 지점으로 두어, 기본 알고리즘(6.4) 외에 예측 기반·시간대 기반 등 운영자 정책을 조립할 수 있습니다. 호출 시점(요청 시 scale-up, 주기 scale-down)과 `MaxConcurrency` clamp 는 controller 가 강제하므로 커스텀 구현이 안전 한도를 벗어날 수 없습니다.
 14. **admin API 는 선택 기능이며 별도 포트 + 인증 없음** — 배포 편의(클라이언트에 DB/S3 자격증명 불필요)를 위해 controller 에 붙이되, gRPC control plane 포트와 분리하고 기본 비활성으로 두었습니다 (14장). 인증을 내장하지 않는 대신 "사설망 전용" 을 계약으로 명시합니다 — 운영자가 앞단에 인증 프록시를 두거나 port-forward 로만 접근하는 것을 전제합니다. 기존 direct 모드(`duru deploy --pg-dsn --s3-*`)는 admin API 없이도 배포할 수 있도록 그대로 유지합니다.

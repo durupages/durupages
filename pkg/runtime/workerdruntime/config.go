@@ -71,9 +71,10 @@ type pageBuild struct {
 }
 
 // generateConfig renders the workerd config and the generated worker scripts
-// for spec, with the entry socket listening on 127.0.0.1:port. Output is
+// for spec, with the entry socket listening on 127.0.0.1:port and each page
+// capped at heapLimitMB (0 = no cap). Output is
 // deterministic: pages keep spec order, bindings and the route map are sorted.
-func generateConfig(spec runtime.InstanceSpec, port int) (*generated, error) {
+func generateConfig(spec runtime.InstanceSpec, port, heapLimitMB int) (*generated, error) {
 	assetsAddr := spec.AssetsEndpoint
 	tailAddr := spec.TailEndpoint
 
@@ -186,6 +187,9 @@ func generateConfig(spec runtime.InstanceSpec, port int) (*generated, error) {
 		}
 		fmt.Fprintf(&s, "          ( name = %s, service = %s )\n", capnpString(assetsBinding), capnpString(pb.assets))
 		s.WriteString("        ],\n")
+		if heapLimitMB > 0 {
+			fmt.Fprintf(&s, "        limits = ( memoryMb = %d ),\n", heapLimitMB)
+		}
 		fmt.Fprintf(&s, "        tails = [%s]\n", capnpString(tailService))
 		s.WriteString("      )\n")
 		s.WriteString("    )")

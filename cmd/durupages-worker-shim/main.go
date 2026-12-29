@@ -141,11 +141,17 @@ func main() {
 
 	bundleDir := envOr("DURUPAGES_BUNDLE_DIR", "/bundles")
 	workDir := envOr("DURUPAGES_RUNTIME_WORKDIR", bundleDir+"/.runtime")
+	heapLimitMB := envInt64("DURUPAGES_ISOLATE_HEAP_LIMIT_MB", 0)
+	if heapLimitMB < 0 || heapLimitMB > workerdruntime.MaxHeapLimitMB {
+		fatalf("durupages-worker-shim: DURUPAGES_ISOLATE_HEAP_LIMIT_MB=%d is not between 0 and %d", heapLimitMB, workerdruntime.MaxHeapLimitMB)
+	}
 	rt := workerdruntime.New(workerdruntime.Options{
 		WorkerdBin: envOr("DURUPAGES_WORKERD_BIN", "workerd"),
 		WorkDir:    workDir,
 		DropToUID:  int(envInt64("DURUPAGES_WORKERD_UID", 0)),
 		DropToGID:  int(envInt64("DURUPAGES_WORKERD_GID", 0)),
+
+		HeapLimitMB: int(heapLimitMB),
 	})
 
 	opts := shim.Options{

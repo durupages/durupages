@@ -2,10 +2,9 @@
 // SPDX-License-Identifier: EPL-2.0
 
 // Package workerdruntime is the default runtime.Runtime implementation: it
-// drives a workerd-family binary (durupages-workerd, or a stock workerd in
-// development). For each load set it generates a config.capnp plus a trusted
-// entry dispatcher and tail worker, then spawns `workerd serve config.capnp`
-// with a cleared environment and, optionally, a dropped uid/gid.
+// drives a workerd binary. For each load set it generates a config.capnp plus a
+// trusted entry dispatcher and tail worker, then spawns `workerd serve
+// config.capnp` with a cleared environment and, optionally, a dropped uid/gid.
 //
 // This package deliberately does NOT implement runtime.MetricsSource: workerd
 // does not push per-request traces to the runtime. Instead the generated tail
@@ -42,6 +41,9 @@ const maxOutputLine = 1 << 20
 // It is a package variable so tests can shorten it.
 var killGrace = 5 * time.Second
 
+// MaxHeapLimitMB is the largest Options.HeapLimitMB workerd accepts.
+const MaxHeapLimitMB = 3584
+
 // Options configures a Runtime.
 type Options struct {
 	// WorkerdBin is the workerd binary path. When empty it falls back to the
@@ -55,6 +57,11 @@ type Options struct {
 	// retries at the same uid and logs a warning.
 	DropToUID int
 	DropToGID int
+	// HeapLimitMB caps the memory of each page's isolate, counting ArrayBuffers
+	// and Wasm. Requests that exceed it fail and the page starts over, while the
+	// other pages keep running. 0 means no cap: V8 then aborts the whole process
+	// when it runs out. At most MaxHeapLimitMB.
+	HeapLimitMB int
 	// Stderr receives workerd's stdout/stderr, line-prefixed with "[workerd]".
 	// Defaults to os.Stderr.
 	Stderr io.Writer
@@ -66,6 +73,7 @@ type Runtime struct {
 	dir    string
 	uid    int
 	gid    int
+	heapMB int
 	stderr io.Writer
 }
 
@@ -88,6 +96,7 @@ func New(opts Options) *Runtime {
 		dir:    opts.WorkDir,
 		uid:    opts.DropToUID,
 		gid:    opts.DropToGID,
+		heapMB: opts.HeapLimitMB,
 		stderr: stderr,
 	}
 }
@@ -110,7 +119,7 @@ func (r *Runtime) Launch(ctx context.Context, spec runtime.InstanceSpec) (runtim
 		return nil, fmt.Errorf("workerdruntime: instance dir: %w", err)
 	}
 
-	gen, err := generateConfig(spec, port)
+	gen, err := generateConfig(spec, port, r.heapMB)
 	if err != nil {
 		_ = os.RemoveAll(dir)
 		return nil, err

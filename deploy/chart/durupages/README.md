@@ -346,8 +346,9 @@ policy with `networkPolicy.enabled=false` where the CNI has no enforcement.
 | `workerNamespace` | `durupages-workers` | Namespace for worker pods |
 | `createWorkerNamespace` | `true` | Whether the chart creates the worker namespace |
 | `workerServiceAccount` | `durupages-worker-noperm` | Worker pod ServiceAccount |
-| `worker.image.repository` / `.tag` | `ghcr.io/durupages/durupages-worker` / appVersion | Worker image the controller stamps onto pods |
+| `worker.image.repository` / `.tag` | `ghcr.io/durupages/durupages-worker` / `v<workerd>-duru<n>` | Worker image the controller stamps onto pods |
 | `<component>.image.digest` | `""` | Pin an exact image (`sha256:…`); wins over `.tag`. Applies to `controller`, `router`, `hub`, `worker` |
+| `worker.isolateHeapLimitMb` | `""` | Memory cap of each page in MiB (`DURUPAGES_ISOLATE_HEAP_LIMIT_MB`); empty = none |
 | `worker.bundleMinIdle` | `""` | `DURUPAGES_BUNDLE_MIN_IDLE` propagated to workers |
 | `worker.bundleCacheMaxBytes` | `""` | `DURUPAGES_BUNDLE_CACHE_MAX_BYTES` propagated to workers |
 | `worker.podOverrides` | `{}` | Cluster-wide scheduling/metadata for **every** worker pod — see [Worker pod overrides](#worker-pod-overrides) |

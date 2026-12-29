@@ -37,6 +37,7 @@ import (
 	"github.com/durupages/durupages/pkg/provider"
 	"github.com/durupages/durupages/pkg/provider/postgres"
 	"github.com/durupages/durupages/pkg/queue/inmemory"
+	"github.com/durupages/durupages/pkg/runtime/workerdruntime"
 	"github.com/durupages/durupages/pkg/scaler/defaultscaler"
 	"github.com/durupages/durupages/pkg/storage"
 	"github.com/durupages/durupages/pkg/storage/s3"
@@ -120,6 +121,7 @@ type config struct {
 	defaults       controller.Defaults
 	bundleMinIdle  string
 	bundleCacheMax string
+	heapLimitMB    int64
 
 	// Admin API (optional, separate port, unauthenticated).
 	adminEnabled   bool
@@ -227,6 +229,7 @@ func parseConfig(args []string, env getenv) (config, error) {
 
 		bundleMinIdle  = fs.String("worker-bundle-min-idle", envOr(env, "DURUPAGES_BUNDLE_MIN_IDLE", ""), "worker bundle LRU min idle (propagated)")
 		bundleCacheMax = fs.String("worker-bundle-cache-max-bytes", envOr(env, "DURUPAGES_BUNDLE_CACHE_MAX_BYTES", ""), "worker bundle cache limit (propagated)")
+		heapLimitMB    = fs.Int64("worker-isolate-heap-limit-mb", envOrInt64(env, "DURUPAGES_ISOLATE_HEAP_LIMIT_MB", 0), "memory cap of each page in a worker pod, in MiB (propagated; 0 = none)")
 
 		adminEnabled   = fs.Bool("admin-enabled", envOr(env, "DURUPAGES_ADMIN_ENABLED", "false") == "true", "enable the unauthenticated admin API on --admin-listen")
 		adminListen    = fs.String("admin-listen", envOr(env, "DURUPAGES_ADMIN_LISTEN", ":9450"), "admin API listen address (separate port)")
@@ -310,7 +313,7 @@ func parseConfig(args []string, env getenv) (config, error) {
 			MaxConcurrencyPerPod: *maxConcPerPod, TargetConcurrencyPerPod: *targetConcPerPod,
 			IdleTTL: *defIdleTTL,
 		},
-		bundleMinIdle: *bundleMinIdle, bundleCacheMax: *bundleCacheMax,
+		bundleMinIdle: *bundleMinIdle, bundleCacheMax: *bundleCacheMax, heapLimitMB: *heapLimitMB,
 		adminEnabled: *adminEnabled, adminListen: *adminListen, adminMaxUpload: *adminMaxUpload,
 		adminTempDir: *adminTempDir,
 		s3: s3.Options{Endpoint: *s3Endpoint, Region: *s3Region, Bucket: *s3Bucket,
@@ -320,6 +323,9 @@ func parseConfig(args []string, env getenv) (config, error) {
 		cfg.hubAdvertiseAddr == "" || cfg.workerImage == "" {
 		return config{}, fmt.Errorf("--pg-dsn, --worker-jwt-signing-key, --controller-addr, " +
 			"--hub-advertise-addr and --worker-image are required")
+	}
+	if cfg.heapLimitMB < 0 || cfg.heapLimitMB > workerdruntime.MaxHeapLimitMB {
+		return config{}, fmt.Errorf("--worker-isolate-heap-limit-mb must be between 0 and %d", workerdruntime.MaxHeapLimitMB)
 	}
 	return cfg, nil
 }
@@ -435,6 +441,7 @@ func run(cfg config) error {
 		HubLogServerName:     cfg.hubLogAdvertiseSNI,
 		BundleMinIdle:        cfg.bundleMinIdle,
 		BundleCacheMaxBytes:  cfg.bundleCacheMax,
+		IsolateHeapLimitMB:   int(cfg.heapLimitMB),
 	})
 	if err != nil {
 		return fmt.Errorf("controller: %w", err)
