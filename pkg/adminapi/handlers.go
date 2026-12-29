@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net/http"
 
+	"github.com/durupages/durupages/pkg/binding"
 	"github.com/durupages/durupages/pkg/provider"
 )
 
@@ -127,10 +128,11 @@ func (s *Server) writePages(w http.ResponseWriter, r *http.Request, admin provid
 // handleUpsertPage serves POST /v1/pages: it creates the page when absent and
 // updates it otherwise.
 //
-// Two fields are merged rather than replaced when the request omits them, so
+// Three fields are merged rather than replaced when the request omits them, so
 // that a partial update cannot silently destroy state that has no other
 // source: config.secret (absent keeps the stored secrets, an explicit object
-// replaces them) and activeDeploymentId (absent keeps the active deployment,
+// replaces them), config.bindings (likewise) and activeDeploymentId (absent
+// keeps the active deployment,
 // which is otherwise only moved by the activate route).
 //
 // customDomains needs a second call: AdminProvider.UpsertPage deliberately
@@ -163,6 +165,9 @@ func (s *Server) handleUpsertPage(w http.ResponseWriter, r *http.Request) {
 		if in.Config.Secret == nil {
 			p.Config.Secret = existing.Config.Secret
 		}
+		if in.Config.Bindings == nil {
+			p.Config.Bindings = existing.Config.Bindings
+		}
 		if in.CustomDomains == nil {
 			p.CustomDomains = existing.CustomDomains
 		}
@@ -176,6 +181,10 @@ func (s *Server) handleUpsertPage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if err := binding.Validate(p.Config.Bindings, p.Config.Env, p.Config.Secret); err != nil {
+		writeError(w, http.StatusBadRequest, codeInvalidRequest, "%v", err)
+		return
+	}
 	if err := admin.UpsertPage(r.Context(), p); err != nil {
 		writeProviderError(w, err, "tenant %q does not exist", p.TenantID)
 		return

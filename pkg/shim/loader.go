@@ -22,6 +22,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/durupages/durupages/pkg/api"
+	"github.com/durupages/durupages/pkg/binding"
 	"github.com/durupages/durupages/pkg/manifest"
 	"github.com/durupages/durupages/pkg/runtime"
 )
@@ -35,6 +36,7 @@ type deployment struct {
 	manifest     *manifest.Manifest
 	env          map[string]string
 	secret       map[string]string
+	bindings     []binding.Binding
 	sizeBytes    int64
 	lastUsed     time.Time
 }
@@ -236,6 +238,7 @@ func (s *Shim) buildSpecLocked(active map[string]string) (runtime.InstanceSpec, 
 			Manifest:     dep.manifest,
 			Env:          dep.env,
 			Secret:       dep.secret,
+			Bindings:     dep.bindings,
 		})
 	}
 	return spec, nil
@@ -347,6 +350,14 @@ func (s *Shim) fetchPageConfig(ctx context.Context, dep *deployment) error {
 	}
 	if secret := resp.GetSecret(); len(secret) > 0 {
 		dep.secret = secret
+	}
+	// Bindings come from the controller only. A bundle is the page author's, and
+	// must not decide what is reachable on the private network.
+	for _, b := range resp.GetBindings() {
+		dep.bindings = append(dep.bindings, binding.Binding{
+			Name: b.GetName(), Type: b.GetType(), Address: b.GetAddress(),
+			Database: b.GetDatabase(), User: b.GetUser(), PasswordSecret: b.GetPasswordSecret(),
+		})
 	}
 	return nil
 }

@@ -86,7 +86,7 @@ service WorkerService {
   // Heartbeat reports liveness/state; responses carry drain instructions and
   // JWT renewals.
   rpc Heartbeat(stream HeartbeatRequest) returns (stream HeartbeatResponse);
-  // GetPageConfig returns a page's Env/Secret bindings. The shim calls it
+  // GetPageConfig returns a page's Env, Secret and Bindings. The shim calls it
   // while lazy-loading a page bundle; the page must belong to the worker
   // JWT's tenant.
   rpc GetPageConfig(GetPageConfigRequest) returns (GetPageConfigResponse);
@@ -99,6 +99,18 @@ message GetPageConfigRequest {
 message GetPageConfigResponse {
   map<string, string> env = 1;
   map<string, string> secret = 2;
+  repeated Binding bindings = 3;
+}
+
+// Binding is a page's connection to a server on the private network
+// (pkg/binding).
+message Binding {
+  string name = 1;
+  string type = 2;
+  string address = 3;
+  string database = 4;
+  string user = 5;
+  string password_secret = 6;
 }
 
 message RegisterRequest {

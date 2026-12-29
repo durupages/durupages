@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/durupages/durupages/pkg/binding"
 	"github.com/durupages/durupages/pkg/bundle"
 	"github.com/durupages/durupages/pkg/provider"
 	"github.com/durupages/durupages/pkg/provider/postgres"
@@ -84,6 +85,9 @@ func deployDirect(o deployOptions, d directOptions) error {
 			return fmt.Errorf("get page: %w", err)
 		}
 		page.Config.Secret = *o.Secrets
+		if err := binding.Validate(page.Config.Bindings, page.Config.Env, page.Config.Secret); err != nil {
+			return fmt.Errorf("set secrets: %w", err)
+		}
 		if err := prov.UpsertPage(ctx, *page); err != nil {
 			return fmt.Errorf("set secrets: %w", err)
 		}

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"time"
 
+	"github.com/durupages/durupages/pkg/binding"
 	"github.com/durupages/durupages/pkg/provider"
 )
 
@@ -55,6 +56,7 @@ type pageConfigDTO struct {
 	RequestTimeout duration          `json:"requestTimeout,omitempty"`
 	Env            map[string]string `json:"env,omitempty"`
 	Secret         map[string]string `json:"secret,omitempty"`
+	Bindings       []binding.Binding `json:"bindings,omitempty"`
 	LogsEnabled    *bool             `json:"logsEnabled,omitempty"`
 }
 
@@ -95,6 +97,7 @@ func encodePageConfig(c provider.PageConfig) ([]byte, error) {
 		RequestTimeout: duration(c.RequestTimeout),
 		Env:            c.Env,
 		Secret:         c.Secret,
+		Bindings:       c.Bindings,
 		LogsEnabled:    c.LogsEnabled,
 	})
 }
@@ -112,6 +115,7 @@ func decodePageConfig(b []byte) (provider.PageConfig, error) {
 		RequestTimeout: time.Duration(dto.RequestTimeout),
 		Env:            dto.Env,
 		Secret:         dto.Secret,
+		Bindings:       dto.Bindings,
 		LogsEnabled:    dto.LogsEnabled,
 	}, nil
 }

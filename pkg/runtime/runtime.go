@@ -18,6 +18,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/durupages/durupages/pkg/binding"
 	"github.com/durupages/durupages/pkg/manifest"
 	"github.com/durupages/durupages/pkg/usage"
 )
@@ -35,6 +36,8 @@ type PageWorker struct {
 	// additionally redacted from logs by the shim.
 	Env    map[string]string
 	Secret map[string]string
+	// Bindings are valid (binding.Validate) together with Env and Secret.
+	Bindings []binding.Binding
 }
 
 // InstanceSpec is the full load set for one runtime instance. Instances are

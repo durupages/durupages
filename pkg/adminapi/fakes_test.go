@@ -6,6 +6,7 @@ package adminapi
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sort"
 	"sync"
 
@@ -82,6 +83,7 @@ func clonePage(p provider.Page) provider.Page {
 	}
 	out.Config.Env = cloneMap(p.Config.Env)
 	out.Config.Secret = cloneMap(p.Config.Secret)
+	out.Config.Bindings = slices.Clone(p.Config.Bindings)
 	return out
 }
 

@@ -10,6 +10,7 @@ package memprovider
 
 import (
 	"context"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -266,6 +267,7 @@ func clonePage(pg provider.Page) *provider.Page {
 	}
 	out.Config.Env = cloneMap(pg.Config.Env)
 	out.Config.Secret = cloneMap(pg.Config.Secret)
+	out.Config.Bindings = slices.Clone(pg.Config.Bindings)
 	if pg.Config.LogsEnabled != nil {
 		v := *pg.Config.LogsEnabled
 		out.Config.LogsEnabled = &v

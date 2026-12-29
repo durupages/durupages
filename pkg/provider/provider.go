@@ -10,6 +10,8 @@ import (
 	"context"
 	"errors"
 	"time"
+
+	"github.com/durupages/durupages/pkg/binding"
 )
 
 // ErrNotFound is returned when a host, page or tenant does not exist.
@@ -54,6 +56,8 @@ type PageConfig struct {
 	RequestTimeout time.Duration
 	Env            map[string]string
 	Secret         map[string]string
+	// Bindings are the page's connections to servers on the private network.
+	Bindings []binding.Binding
 	// LogsEnabled overrides the global log-ingest setting; nil follows it.
 	LogsEnabled *bool
 }

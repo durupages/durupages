@@ -8,6 +8,7 @@ import (
 	"sort"
 	"time"
 
+	"github.com/durupages/durupages/pkg/binding"
 	"github.com/durupages/durupages/pkg/provider"
 )
 
@@ -81,12 +82,15 @@ type pageJSON struct {
 // names, so an operator can see which secrets exist without the values ever
 // leaving the controller. Like CustomDomains it is a pointer: absent means
 // "keep the stored secrets", an explicit object (including {}) replaces them.
+// Bindings follow the same rule, but responses do include them: they name a
+// Secret and never hold its value.
 type pageConfigJSON struct {
 	QueueTimeout   duration           `json:"queueTimeout,omitempty"`
 	RequestTimeout duration           `json:"requestTimeout,omitempty"`
 	Env            map[string]string  `json:"env,omitempty"`
 	Secret         *map[string]string `json:"secret,omitempty"`
 	SecretKeys     []string           `json:"secretKeys,omitempty"`
+	Bindings       *[]binding.Binding `json:"bindings,omitempty"`
 	LogsEnabled    *bool              `json:"logsEnabled,omitempty"`
 }
 
@@ -153,7 +157,7 @@ func toPageJSON(p provider.Page) pageJSON {
 	if domains == nil {
 		domains = []string{}
 	}
-	return pageJSON{
+	out := pageJSON{
 		ID:                 p.ID,
 		TenantID:           p.TenantID,
 		ActiveDeploymentID: p.ActiveDeploymentID,
@@ -166,6 +170,10 @@ func toPageJSON(p provider.Page) pageJSON {
 			LogsEnabled:    p.Config.LogsEnabled,
 		},
 	}
+	if len(p.Config.Bindings) > 0 {
+		out.Config.Bindings = &p.Config.Bindings
+	}
+	return out
 }
 
 // toProvider converts the wire form back to a provider page. Fields whose
@@ -188,6 +196,9 @@ func (p pageJSON) toProvider() provider.Page {
 	}
 	if p.Config.Secret != nil {
 		out.Config.Secret = *p.Config.Secret
+	}
+	if p.Config.Bindings != nil {
+		out.Config.Bindings = *p.Config.Bindings
 	}
 	return out
 }

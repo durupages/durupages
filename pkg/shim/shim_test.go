@@ -5,11 +5,13 @@ package shim
 
 import (
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/durupages/durupages/pkg/api"
+	"github.com/durupages/durupages/pkg/binding"
 	"github.com/durupages/durupages/pkg/runtime"
 	"github.com/durupages/durupages/pkg/workerauth"
 )
@@ -329,8 +331,9 @@ func TestPageConfigFromController(t *testing.T) {
 		env: map[string]string{"MODE": "file", "KEEP": "yes"},
 	}))
 	h.worker.setPageConfig("blog", &api.GetPageConfigResponse{
-		Env:    map[string]string{"MODE": "rpc"},
-		Secret: map[string]string{"API_KEY": "supersecret1"},
+		Env:      map[string]string{"MODE": "rpc"},
+		Secret:   map[string]string{"API_KEY": "supersecret1"},
+		Bindings: []*api.Binding{{Name: "DB", Type: "hyperdrive", Address: "db:5432", Database: "site", User: "app", PasswordSecret: "API_KEY"}},
 	})
 
 	if resp, _ := h.proxyRequest("blog", "dep1", "req-1"); resp.StatusCode != http.StatusOK {
@@ -346,5 +349,9 @@ func TestPageConfigFromController(t *testing.T) {
 	}
 	if pw.Secret["API_KEY"] != "supersecret1" {
 		t.Errorf("Secret[API_KEY] = %q, want supersecret1", pw.Secret["API_KEY"])
+	}
+	want := []binding.Binding{{Name: "DB", Type: binding.TypeHyperdrive, Address: "db:5432", Database: "site", User: "app", PasswordSecret: "API_KEY"}}
+	if !slices.Equal(pw.Bindings, want) {
+		t.Errorf("Bindings = %+v, want %+v", pw.Bindings, want)
 	}
 }

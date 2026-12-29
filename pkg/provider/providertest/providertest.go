@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/durupages/durupages/pkg/binding"
 	"github.com/durupages/durupages/pkg/provider"
 )
 
@@ -166,6 +167,7 @@ func RunConformance(t *testing.T, factory func(t *testing.T) Harness) {
 				RequestTimeout: 90 * time.Second,
 				Env:            map[string]string{"API_URL": "https://api", "FLAG": "on"},
 				Secret:         map[string]string{"TOKEN": "s3cr3t"},
+				Bindings:       []binding.Binding{{Name: "DB", Type: binding.TypeHyperdrive, Address: "db:5432", Database: "site", User: "app", PasswordSecret: "TOKEN"}},
 				LogsEnabled:    &enabled,
 			},
 		}
