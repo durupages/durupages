@@ -62,8 +62,8 @@ make e2e-up
 go run ./cmd/duru deploy \
   --dir ./e2e/fixtures/worker-site \
   --tenant acme --page app \
-  --pg-dsn 'postgres://duru:duru@localhost:55432/duru?sslmode=disable' \
-  --s3-endpoint http://localhost:59000 --s3-bucket durupages \
+  --pg-dsn 'postgres://duru:duru@localhost:15432/duru?sslmode=disable' \
+  --s3-endpoint http://localhost:19000 --s3-bucket durupages \
   --s3-access-key minioadmin --s3-secret-key minioadmin
 
 curl -H 'Host: app.pages.local' http://localhost:18080/api/hello

@@ -69,7 +69,9 @@ services:
     networks:
       - durunet
     ports:
-      - "55432:5432"
+      # Host ports stay below 32768: from there on Linux hands them out for
+      # outgoing connections, and one that is taken stops the stack from starting.
+      - "15432:5432"
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U duru -d duru"]
       interval: 3s
@@ -90,7 +92,7 @@ services:
     networks:
       - durunet
     ports:
-      - "59000:9000"
+      - "19000:9000"
 
   # One-shot: create the deployment bucket in MinIO. The e2e-up script gates this
   # on MinIO readiness (host-side health probe) before invoking it; the minio
