@@ -4,6 +4,7 @@
 package workerdruntime
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"io"
@@ -272,6 +273,51 @@ func TestIntegrationRealWorkerd(t *testing.T) {
 	if resp.StatusCode != 200 {
 		t.Errorf("status = %d, want 200", resp.StatusCode)
 	}
+}
+
+// workerd prints console output on its own stdout, outside the tail trace.
+func TestIntegrationOutputIsRedacted(t *testing.T) {
+	bin := os.Getenv("DURUPAGES_WORKERD_BIN")
+	if bin == "" {
+		t.Skip("DURUPAGES_WORKERD_BIN not set")
+	}
+	dir := writeBundle(t, t.TempDir(), map[string]string{"worker/index.js": `
+export default { fetch(request, env) { console.log("token is", env.TOKEN); return new Response("ok"); } };
+`})
+	out, w := io.Pipe()
+	inst, err := New(Options{WorkerdBin: bin, WorkDir: t.TempDir(), Stderr: w}).Launch(context.Background(), runtime.InstanceSpec{
+		AssetsEndpoint: "127.0.0.1:8081", TailEndpoint: "127.0.0.1:8082",
+		Pages:        []runtime.PageWorker{{PageID: "blog", BundleDir: dir, Secret: map[string]string{"TOKEN": "secret-value"}}},
+		RedactOutput: func(line string) string { return strings.ReplaceAll(line, "secret-value", "[gone]") },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer inst.Close()
+	defer out.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	stop := context.AfterFunc(ctx, func() { out.Close() })
+	defer stop()
+	if err := inst.WaitReady(ctx); err != nil {
+		t.Fatal(err)
+	}
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+inst.Endpoint()+"/", nil)
+	req.Header.Set("X-DuruPages-Page", "blog")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	for sc := bufio.NewScanner(out); sc.Scan(); {
+		if line := sc.Text(); strings.Contains(line, "token is") {
+			if line != "[workerd] token is [gone]" {
+				t.Errorf("got %q", line)
+			}
+			return
+		}
+	}
+	t.Error("console output not found")
 }
 
 // TestIntegrationDatabaseBinding checks, on a real workerd, that a page reaches

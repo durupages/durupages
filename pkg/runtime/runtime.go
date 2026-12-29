@@ -47,6 +47,9 @@ type InstanceSpec struct {
 	AssetsEndpoint string
 	// TailEndpoint is the shim's trace collector base URL (loopback).
 	TailEndpoint string
+	// RedactOutput, when set, is applied to each line the engine writes to its
+	// own stdout/stderr before the runtime forwards it. Pages can print there.
+	RedactOutput func(line string) string
 }
 
 // Runtime launches instances.

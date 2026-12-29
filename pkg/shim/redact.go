@@ -60,6 +60,15 @@ func newRedactor(secrets ...map[string]string) *redactor {
 			add(url.QueryEscape(val), key)
 			add(base64.StdEncoding.EncodeToString([]byte(val)), key)
 			add(base64.RawStdEncoding.EncodeToString([]byte(val)), key)
+			// Engine output is redacted line by line, so a value that spans lines
+			// (a PEM key) never appears whole there.
+			if strings.Contains(val, "\n") {
+				for _, line := range strings.Split(val, "\n") {
+					if line = strings.TrimSpace(line); len(line) >= minSecretLen {
+						add(line, key)
+					}
+				}
+			}
 
 			// The page never sees a database Secret as it is stored: workerd hands
 			// out a connection string with another host. Match the password too.

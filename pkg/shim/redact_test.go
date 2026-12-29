@@ -7,8 +7,10 @@ import (
 	"encoding/base64"
 	"fmt"
 	"net/url"
+	"slices"
 	"testing"
 
+	"github.com/durupages/durupages/pkg/runtime"
 	"github.com/durupages/durupages/pkg/usage"
 )
 
@@ -76,6 +78,22 @@ func TestRedactorCoversEveryLoadedDeployment(t *testing.T) {
 		if got := s.redactor.Load().redactString(value); got != want {
 			t.Errorf("%s: got %q, want %q", value, got, want)
 		}
+	}
+}
+
+// The engine's own output is redacted as well, from the moment it starts.
+func TestEngineOutputIsRedactedDuringLaunch(t *testing.T) {
+	h, hub := newHarness(t, harnessOpts{})
+	hub.set("acme", "blog", "dep1", buildBundleTar(t, bundleSpec{tenant: "acme", page: "blog", dep: "dep1",
+		secret: map[string]string{"TOKEN": "supersecretvalue", "KEY": "-----BEGIN KEY-----\nc2VjcmV0LWtleQ\n-----END KEY-----\n"}}))
+	var got []string
+	h.rt.onLaunch = func(spec runtime.InstanceSpec) {
+		got = append(got, spec.RedactOutput("token supersecretvalue"), spec.RedactOutput("c2VjcmV0LWtleQ"))
+	}
+	h.proxyRequest("blog", "dep1", "req-1")
+	want := []string{"token [REDACTED:TOKEN]", "[REDACTED:KEY]"}
+	if !slices.Equal(got, want) {
+		t.Errorf("got %q, want %q", got, want)
 	}
 }
 

@@ -63,6 +63,7 @@ type fakeRuntime struct {
 	specs     []runtime.InstanceSpec
 	instances []*fakeInstance
 	launchErr error
+	onLaunch  func(spec runtime.InstanceSpec)
 	hook      func(spec runtime.InstanceSpec, w http.ResponseWriter, r *http.Request)
 }
 
@@ -76,6 +77,9 @@ func (f *fakeRuntime) Launch(ctx context.Context, spec runtime.InstanceSpec) (ru
 	f.specs = append(f.specs, spec)
 	hook := f.hook
 	f.mu.Unlock()
+	if f.onLaunch != nil {
+		f.onLaunch(spec)
+	}
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if hook != nil {

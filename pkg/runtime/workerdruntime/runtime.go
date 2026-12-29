@@ -138,7 +138,7 @@ func (r *Runtime) Launch(ctx context.Context, spec runtime.InstanceSpec) (runtim
 		killGrace: killGrace,
 		done:      make(chan struct{}),
 	}
-	if err := r.start(inst); err != nil {
+	if err := r.start(inst, spec.RedactOutput); err != nil {
 		_ = os.RemoveAll(dir)
 		return nil, err
 	}
@@ -147,7 +147,7 @@ func (r *Runtime) Launch(ctx context.Context, spec runtime.InstanceSpec) (runtim
 
 // start spawns workerd for inst, wiring output capture and the optional uid/gid
 // drop with an automatic EPERM fallback.
-func (r *Runtime) start(inst *instance) error {
+func (r *Runtime) start(inst *instance, redact func(string) string) error {
 	cmd := exec.Command(r.bin, "serve", "config.capnp")
 	cmd.Dir = inst.dir
 	// Cleared environment: only a minimal PATH so the binary and its loader
@@ -194,8 +194,8 @@ func (r *Runtime) start(inst *instance) error {
 	}
 
 	inst.cmd = cmd
-	go pipePrefixed(r.stderr, stdout)
-	go pipePrefixed(r.stderr, stderr)
+	go pipePrefixed(r.stderr, stdout, redact)
+	go pipePrefixed(r.stderr, stderr, redact)
 	go func() {
 		inst.waitErr = cmd.Wait()
 		close(inst.done)
@@ -347,10 +347,16 @@ func writeFiles(dir string, files map[string][]byte) error {
 }
 
 // pipePrefixed copies r to w line by line, prefixing each line with "[workerd]".
-func pipePrefixed(w io.Writer, r io.Reader) {
+// workerd prints console output here as the page wrote it, so redact (optional)
+// has to see every line.
+func pipePrefixed(w io.Writer, r io.Reader, redact func(string) string) {
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 	for sc.Scan() {
-		fmt.Fprintf(w, "[workerd] %s\n", sc.Text())
+		line := sc.Text()
+		if redact != nil {
+			line = redact(line)
+		}
+		fmt.Fprintf(w, "[workerd] %s\n", line)
 	}
 }
