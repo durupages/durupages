@@ -182,12 +182,42 @@ echo "  hub bundle activity:"
 docker logs durupages-hub 2>&1 | grep -iE "bundle|GET /|download" | tail -8 | sed 's/^/    /' || true
 
 # ---------------------------------------------------------------------------
-# Scenario 5 (TLS runs only): prove the traffic between components was actually
+# Scenario 5: a binding reaches a private address, the page itself does not.
+# ---------------------------------------------------------------------------
+scenario "5. Binding to a server on the private network"
+
+PG_ADDRESS="$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' durupages-postgres):5432"
+if duru_deploy --dir "${FIXTURES}/bindings-site" --tenant acme --page bound; then
+  c_pass "deployed bindings-site (tenant=acme, page=bound)"
+else
+  c_fail "deploy bindings-site"
+fi
+# This stack has no admin API, so configure the page where it is stored.
+psql_out="$(docker exec -i durupages-postgres psql -qAt -U duru duru 2>&1 <<SQL
+UPDATE pages SET config = '{
+  "env": {"DB_ADDRESS": "${PG_ADDRESS}"},
+  "secret": {"DB_PASSWORD": "duru"},
+  "bindings": [{"name": "DB", "type": "hyperdrive", "address": "${PG_ADDRESS}",
+                "database": "duru", "user": "duru", "passwordSecret": "DB_PASSWORD"}]
+}' WHERE id = 'bound';
+SQL
+)" || c_fail "configure page bound: ${psql_out}"
+
+curl_get_worker "bound.${PAGES_DOMAIN}" "/"
+if [[ "${CODE}" == "200" && "$(cat "${BODY}")" =~ ^\{\"binding\":\"[SN]\",\"direct\":\"refused\"\}$ ]]; then
+  c_pass "PostgreSQL answers through the binding, a direct connection is refused (${TIME}s)"
+else
+  c_fail "bindings -> got ${CODE} in ${TIME}s, body: $(head -c200 "${BODY}")"
+  dump_diagnostics
+fi
+
+# ---------------------------------------------------------------------------
+# Scenario 6 (TLS runs only): prove the traffic between components was actually
 # encrypted. Without this the TLS run could pass while silently falling back to
 # plaintext, which is precisely the failure mode it exists to catch.
 # ---------------------------------------------------------------------------
 if [[ "${E2E_TLS}" == "1" ]]; then
-  scenario "5. TLS actually in use between components"
+  scenario "6. TLS actually in use between components"
 
   if docker logs durupages-hub 2>&1 | grep -qE '"msg":"bundle HTTP listening".*"tls":true'; then
     c_pass "hub bundle listener served TLS"

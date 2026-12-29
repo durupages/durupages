@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/durupages/durupages/pkg/binding"
 	"github.com/durupages/durupages/pkg/provider"
 )
 
@@ -55,6 +56,7 @@ func TestPageConfigJSONRoundtrip(t *testing.T) {
 		RequestTimeout: time.Hour,
 		Env:            map[string]string{"API": "https://api", "N": "1"},
 		Secret:         map[string]string{"TOKEN": "abc"},
+		Bindings:       []binding.Binding{{Name: "DB", Type: binding.TypeHyperdrive, Address: "db:5432", Database: "site", User: "app", PasswordSecret: "TOKEN"}},
 		LogsEnabled:    &enabled,
 	}
 	b, err := encodePageConfig(cfg)

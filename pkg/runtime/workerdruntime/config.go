@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/durupages/durupages/pkg/api"
+	"github.com/durupages/durupages/pkg/binding"
 	"github.com/durupages/durupages/pkg/runtime"
 )
 
@@ -29,7 +30,7 @@ const (
 	entryModule   = "entry.js"
 	tailModule    = "tail.js"
 	routesBinding = "ROUTES"
-	assetsBinding = "ASSETS"
+	assetsBinding = binding.Reserved
 	tailEndptBind = "TAIL_ENDPOINT"
 )
 
@@ -89,6 +90,11 @@ func generateConfig(spec runtime.InstanceSpec, port int) (*generated, error) {
 		if len(mods) == 0 {
 			return nil, fmt.Errorf("workerdruntime: page %q: no worker modules found", p.PageID)
 		}
+		// The config is trusted input to workerd, so do not rely on whoever
+		// stored the page having checked it.
+		if err := binding.Validate(p.Bindings, p.Env, p.Secret); err != nil {
+			return nil, fmt.Errorf("workerdruntime: page %q: %w", p.PageID, err)
+		}
 		svc := fmt.Sprintf("svc_%d", i)
 		builds[i] = pageBuild{
 			name:    fmt.Sprintf("page_%d", i),
@@ -147,8 +153,9 @@ func generateConfig(spec runtime.InstanceSpec, port int) (*generated, error) {
 	// external service the tail worker's global outbound points at.
 	svcs = append(svcs, externalService(tailOutbound, tailAddr, ""))
 
-	// one page worker + one assets external service per page.
-	for _, pb := range builds {
+	// one page worker + one external service per binding and for the assets.
+	for i, pb := range builds {
+		var targets []string
 		var s strings.Builder
 		writeServiceOpen(&s, pb.name)
 		s.WriteString("      worker = (\n")
@@ -165,6 +172,15 @@ func generateConfig(spec runtime.InstanceSpec, port int) (*generated, error) {
 			s.WriteString("],\n")
 		}
 		s.WriteString("        bindings = [\n")
+		for j, bd := range pb.page.Bindings {
+			target := fmt.Sprintf("bind_%d_%d", i, j)
+			value, service, err := bindingValue(bd, target, pb.page.Secret)
+			if err != nil {
+				return nil, fmt.Errorf("workerdruntime: page %q: %w", pb.page.PageID, err)
+			}
+			fmt.Fprintf(&s, "          ( name = %s, %s ),\n", capnpString(bd.Name), value)
+			targets = append(targets, service)
+		}
 		for _, kv := range mergedBindings(pb.page) {
 			fmt.Fprintf(&s, "          ( name = %s, text = %s ),\n", capnpString(kv.key), capnpString(kv.val))
 		}
@@ -174,6 +190,7 @@ func generateConfig(spec runtime.InstanceSpec, port int) (*generated, error) {
 		s.WriteString("      )\n")
 		s.WriteString("    )")
 		svcs = append(svcs, s.String())
+		svcs = append(svcs, targets...)
 
 		inject := fmt.Sprintf("          injectRequestHeaders = [\n            ( name = %s, value = %s )\n          ]",
 			capnpString(api.HeaderPage), capnpString(pb.page.PageID))
@@ -244,6 +261,31 @@ func externalService(name, addr, extraHTTP string) string {
 	return s.String()
 }
 
+// tcpService renders an `external` service that opens raw TCP connections to addr.
+func tcpService(name, addr string) string {
+	var s strings.Builder
+	writeServiceOpen(&s, name)
+	fmt.Fprintf(&s, "      external = ( address = %s, tcp = () )\n", capnpString(addr))
+	s.WriteString("    )")
+	return s.String()
+}
+
+// bindingValue renders a valid page binding: its value on env, and the external
+// service, called target, that it leads to.
+func bindingValue(b binding.Binding, target string, secret map[string]string) (value, service string, err error) {
+	switch b.Type {
+	case binding.TypeHyperdrive:
+		return fmt.Sprintf("hyperdrive = ( designator = %s, database = %s, user = %s, password = %s, scheme = \"postgres\" )",
+			capnpString(target), capnpString(b.Database), capnpString(b.User), capnpString(secret[b.PasswordSecret])), tcpService(target, b.Address), nil
+	case binding.TypeHTTP:
+		return "service = " + capnpString(target), externalService(target, b.Address, ""), nil
+	case binding.TypeTCP:
+		return "service = " + capnpString(target), tcpService(target, b.Address), nil
+	default:
+		return "", "", fmt.Errorf("binding %q: type %q is not supported", b.Name, b.Type)
+	}
+}
+
 // endpointURL turns a host:port loopback endpoint into an http:// URL with a
 // trailing slash, suitable for the tail worker's fetch target.
 func endpointURL(hostPort string) string {
@@ -264,11 +306,11 @@ func compatFlags(p runtime.PageWorker) []string {
 	return p.Manifest.Compat.Flags
 }
 
-type binding struct{ key, val string }
+type textBinding struct{ key, val string }
 
 // mergedBindings returns Env and Secret as one sorted binding list. Env and
 // Secret are exposed identically (the contract); Secret wins on a key clash.
-func mergedBindings(p runtime.PageWorker) []binding {
+func mergedBindings(p runtime.PageWorker) []textBinding {
 	merged := make(map[string]string, len(p.Env)+len(p.Secret))
 	for k, v := range p.Env {
 		merged[k] = v
@@ -281,9 +323,9 @@ func mergedBindings(p runtime.PageWorker) []binding {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
-	out := make([]binding, 0, len(keys))
+	out := make([]textBinding, 0, len(keys))
 	for _, k := range keys {
-		out = append(out, binding{key: k, val: merged[k]})
+		out = append(out, textBinding{key: k, val: merged[k]})
 	}
 	return out
 }

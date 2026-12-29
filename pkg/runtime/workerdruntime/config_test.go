@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/durupages/durupages/pkg/binding"
 	"github.com/durupages/durupages/pkg/manifest"
 	"github.com/durupages/durupages/pkg/runtime"
 )
@@ -92,6 +93,27 @@ func checkGolden(t *testing.T, name string, got []byte) {
 	}
 	if string(got) != string(want) {
 		t.Errorf("%s mismatch:\n--- got ---\n%s\n--- want ---\n%s", name, got, want)
+	}
+}
+
+func TestGenerateConfigBindingsGolden(t *testing.T) {
+	spec := goldenSpec(t)
+	spec.Pages = spec.Pages[:1]
+	spec.Pages[0].Secret["DB_PASSWORD"] = "p$ss-word"
+	spec.Pages[0].Bindings = []binding.Binding{
+		{Name: "DB", Type: binding.TypeHyperdrive, Address: "pgbouncer.db:5432", Database: "site", User: "app", PasswordSecret: "DB_PASSWORD"},
+		{Name: "CACHE", Type: binding.TypeTCP, Address: "10.0.0.7:6379"},
+		{Name: "API", Type: binding.TypeHTTP, Address: "api.internal:8080"},
+	}
+	gen, err := generateConfig(spec, 8788)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkGolden(t, "config-bindings.capnp.golden", gen.Capnp)
+
+	spec.Pages[0].Bindings[0].PasswordSecret = "NOPE"
+	if _, err := generateConfig(spec, 8788); err == nil {
+		t.Error("an invalid binding was rendered")
 	}
 }
 

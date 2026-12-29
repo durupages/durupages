@@ -158,9 +158,10 @@ duru --page blog page set --request-timeout 5s   # keeps the existing env untouc
 ```
 
 Pass `--replace` to skip the read and write exactly what the file and flags specify.
-Note that three fields survive `--replace` anyway, because the API itself treats an
-absent value as "keep": `secret`, `customDomains` and `activeDeploymentId`. Clear those
-explicitly (`--clear-secrets`, `--clear-domains`) if that is what you want.
+Note that four fields survive `--replace` anyway, because the API itself treats an
+absent value as "keep": `secret`, `bindings`, `customDomains` and `activeDeploymentId`.
+Clear those explicitly (`--clear-secrets`, `--clear-domains`, `"bindings": []` in a file)
+if that is what you want.
 
 ### Maps merge, lists replace
 
@@ -277,6 +278,41 @@ Because of that, a `get > edit > set` round-trip cannot rewrite existing secret 
 it leaves them untouched (an absent field is kept server-side). `--secret` on `page set`
 replaces the whole map; for per-key changes use [`duru secret`](#secret) below, which
 does the read-modify-write on the server where the values are visible.
+
+### Bindings
+
+A worker cannot reach private addresses with `fetch()` or `connect()`. `config.bindings`
+gives a page named connections to individual servers there. Set it with a file:
+
+```sh
+printf '%s' "$DB_PASSWORD" | duru --page blog secret put DB_PASSWORD
+duru --page blog page set -f - <<'EOF'
+{"config": {"bindings": [
+  {"name": "DB", "type": "hyperdrive", "address": "pgbouncer.db:5432",
+   "database": "site", "user": "app", "passwordSecret": "DB_PASSWORD"},
+  {"name": "CACHE", "type": "tcp", "address": "redis.cache:6379"},
+  {"name": "API", "type": "http", "address": "internal-api.default:8080"}
+]}}
+EOF
+```
+
+| Type | In the worker |
+|---|---|
+| `hyperdrive` | PostgreSQL, with the interface of a Cloudflare Hyperdrive binding: `new pg.Client({ connectionString: env.DB.connectionString })` |
+| `tcp` | `env.CACHE.connect("redis:6379")` returns a socket. The argument is required but the connection always goes to `address` |
+| `http` | `env.API.fetch("http://api/path")`. The host in the URL only becomes the `Host` header |
+
+- The list replaces the stored one. Leaving the field out keeps it; `[]` removes every
+  binding. Like env and secrets, a change reaches a running Pod with the next deployment.
+- A name must be unused by the page's env and secrets. A secret that a binding refers to
+  cannot be deleted before the binding.
+- Whoever can set bindings decides what a page reaches inside your network. Being able to
+  change secrets does not grant that. Do not pass addresses through from page authors.
+- The worker NetworkPolicy also has to allow egress to the address.
+- For `hyperdrive`, the database name, user and password must consist of letters, digits
+  and `-._~!$&'()*+,;=`, because they appear unescaped in the connection string.
+- There is no pooling and no TLS to the server. Put PgBouncer or similar in front of a
+  database, because a worker cannot reuse a socket across requests.
 
 ### Custom domains
 

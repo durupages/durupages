@@ -6,6 +6,7 @@ package adminapi
 import (
 	"net/http"
 
+	"github.com/durupages/durupages/pkg/binding"
 	"github.com/durupages/durupages/pkg/provider"
 )
 
@@ -292,6 +293,11 @@ func (s *Server) updateSecrets(w http.ResponseWriter, r *http.Request, admin pro
 		// Normalize "no secrets" to nil: an empty map and a nil map mean the
 		// same thing to every provider and to toPageJSON.
 		updated.Config.Secret = nil
+	}
+	// A binding may refer to a secret that this change removes.
+	if err := binding.Validate(updated.Config.Bindings, updated.Config.Env, updated.Config.Secret); err != nil {
+		writeError(w, http.StatusBadRequest, codeInvalidRequest, "%v", err)
+		return
 	}
 	if err := admin.UpsertPage(r.Context(), updated); err != nil {
 		writeProviderError(w, err, "page %q does not exist", pageID)

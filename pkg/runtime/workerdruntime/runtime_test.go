@@ -9,7 +9,9 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -18,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/durupages/durupages/pkg/binding"
 	"github.com/durupages/durupages/pkg/runtime"
 )
 
@@ -394,4 +397,100 @@ export default { fetch(request, env) { console.log("token is", env.TOKEN); retur
 		}
 	}
 	t.Error("console output not found")
+}
+
+// TestIntegrationBindings checks, on a real workerd, that a page reaches what
+// its bindings name and nothing else on a private address.
+func TestIntegrationBindings(t *testing.T) {
+	bin := os.Getenv("DURUPAGES_WORKERD_BIN")
+	if bin == "" {
+		t.Skip("DURUPAGES_WORKERD_BIN not set")
+	}
+	greeter := func(greeting string) string {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { ln.Close() })
+		go func() {
+			for {
+				c, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				_, _ = c.Write([]byte(greeting))
+				_ = c.Close()
+			}
+		}()
+		return ln.Addr().String()
+	}
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "api "+r.URL.Path)
+	}))
+	defer api.Close()
+	db, cache := greeter("database"), greeter("cache")
+
+	dir := writeBundle(t, t.TempDir(), map[string]string{"worker/index.js": `
+import { connect } from "cloudflare:sockets";
+async function read(open) {
+  try {
+    const socket = open();
+    await socket.opened;
+    return await new Response(socket.readable).text();
+  } catch (e) { return "refused"; }
+}
+export default {
+  async fetch(request, env) {
+    const own = new URL(env.DB.connectionString);
+    return Response.json({
+      db: await read(() => connect(own.host)),
+      cache: await read(() => env.CACHE.connect("ignored:1")),
+      api: await (await env.API.fetch("http://ignored/path")).text(),
+      directTCP: await read(() => connect(env.CACHE_ADDRESS)),
+      directHTTP: await fetch("http://" + env.API_ADDRESS + "/").then(r => r.text(), () => "refused"),
+      user: own.username, database: own.pathname,
+      // Every character binding.Validate allows has to survive as it is: the
+      // redactor looks for the stored value.
+      password: env.DB.password === env.DB_PASSWORD && decodeURIComponent(own.password) === env.DB_PASSWORD &&
+        env.DB.connectionString.includes(":" + env.DB_PASSWORD + "@"),
+      addressHidden: !env.DB.connectionString.includes(env.DB_ADDRESS),
+    });
+  }
+};
+`})
+	inst, err := New(Options{WorkerdBin: bin, WorkDir: t.TempDir(), Stderr: io.Discard}).Launch(context.Background(), runtime.InstanceSpec{
+		AssetsEndpoint: "127.0.0.1:8081", TailEndpoint: "127.0.0.1:8082",
+		Pages: []runtime.PageWorker{{
+			PageID: "blog", BundleDir: dir,
+			Env:    map[string]string{"DB_ADDRESS": db, "CACHE_ADDRESS": cache, "API_ADDRESS": api.Listener.Addr().String()},
+			Secret: map[string]string{"DB_PASSWORD": "p-._~!$&'()*+,;=w"},
+			Bindings: []binding.Binding{
+				{Name: "DB", Type: binding.TypeHyperdrive, Address: db, Database: "site", User: "app", PasswordSecret: "DB_PASSWORD"},
+				{Name: "CACHE", Type: binding.TypeTCP, Address: cache},
+				{Name: "API", Type: binding.TypeHTTP, Address: api.Listener.Addr().String()},
+			},
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer inst.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	if err := inst.WaitReady(ctx); err != nil {
+		t.Fatal(err)
+	}
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+inst.Endpoint()+"/", nil)
+	req.Header.Set("X-DuruPages-Page", "blog")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	got, _ := io.ReadAll(resp.Body)
+	want := `{"db":"database","cache":"cache","api":"api /path","directTCP":"refused","directHTTP":"refused",` +
+		`"user":"app","database":"/site","password":true,"addressHidden":true}`
+	if string(got) != want {
+		t.Errorf("got  %s\nwant %s", got, want)
+	}
 }

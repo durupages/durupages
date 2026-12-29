@@ -421,6 +421,42 @@ func TestPageSetFileAndPrecedence(t *testing.T) {
 	}
 }
 
+func TestPageBindings(t *testing.T) {
+	api := newTestAPI(t)
+	api.mustRun(t, "--tenant", "acme", "tenant", "set")
+	file := `{"config":{"secret":{"DB_PASSWORD":"hunter2-value"},"bindings":[
+		{"name":"DB","type":"hyperdrive","address":"db:5432","database":"site","user":"app","passwordSecret":"DB_PASSWORD"},
+		{"name":"CACHE","type":"tcp","address":"redis:6379"}]}}`
+	if res := api.runIn(t, file, "--tenant", "acme", "--page", "blog", "page", "set", "-f", "-"); res.code != 0 {
+		t.Fatalf("exit %d: %s", res.code, res.stderr)
+	}
+	bindings := func() int {
+		t.Helper()
+		obj := api.mustRun(t, "--page", "blog", "page", "get").object(t)
+		list, _ := dig(t, obj, "config", "bindings").([]any)
+		return len(list)
+	}
+
+	// Unrelated changes keep them, with and without --replace.
+	api.mustRun(t, "--page", "blog", "page", "set", "--env", "A=1")
+	api.mustRun(t, "--page", "blog", "--tenant", "acme", "page", "set", "--replace", "--env", "A=1")
+	if n := bindings(); n != 2 {
+		t.Fatalf("%d bindings left, want 2", n)
+	}
+
+	// The API's explanation reaches the user.
+	if res := api.run(t, "--page", "blog", "secret", "delete", "DB_PASSWORD"); res.code == 0 || !strings.Contains(res.stderr, `no secret "DB_PASSWORD"`) {
+		t.Fatalf("exit %d: %s", res.code, res.stderr)
+	}
+
+	if res := api.runIn(t, `{"config":{"bindings":[]}}`, "--page", "blog", "page", "set", "-f", "-"); res.code != 0 {
+		t.Fatalf("exit %d: %s", res.code, res.stderr)
+	}
+	if n := bindings(); n != 0 {
+		t.Fatalf("%d bindings left, want 0", n)
+	}
+}
+
 func TestPageMapMergeAndListReplace(t *testing.T) {
 	api := newTestAPI(t)
 	seed(t, api, "acme", "blog")

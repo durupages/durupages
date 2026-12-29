@@ -16,8 +16,10 @@ import (
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/durupages/durupages/pkg/api"
+	"github.com/durupages/durupages/pkg/binding"
 	"github.com/durupages/durupages/pkg/provider"
 	"github.com/durupages/durupages/pkg/provider/memprovider"
 	"github.com/durupages/durupages/pkg/scaler"
@@ -799,8 +801,9 @@ func TestGetPageConfig(t *testing.T) {
 	e.prov.PutPage(provider.Page{
 		ID: "blog", TenantID: "acme", ActiveDeploymentID: "dep1",
 		Config: provider.PageConfig{
-			Env:    map[string]string{"MODE": "prod"},
-			Secret: map[string]string{"API_KEY": "supersecret1"},
+			Env:      map[string]string{"MODE": "prod"},
+			Secret:   map[string]string{"API_KEY": "supersecret1"},
+			Bindings: []binding.Binding{{Name: "DB", Type: binding.TypeHyperdrive, Address: "db:5432", Database: "site", User: "app", PasswordSecret: "API_KEY"}},
 		},
 	})
 	e.putTenant("rival", 1)
@@ -813,6 +816,10 @@ func TestGetPageConfig(t *testing.T) {
 	}
 	if resp.GetEnv()["MODE"] != "prod" || resp.GetSecret()["API_KEY"] != "supersecret1" {
 		t.Fatalf("unexpected config: %+v", resp)
+	}
+	want := &api.Binding{Name: "DB", Type: "hyperdrive", Address: "db:5432", Database: "site", User: "app", PasswordSecret: "API_KEY"}
+	if got := resp.GetBindings(); len(got) != 1 || !proto.Equal(got[0], want) {
+		t.Fatalf("bindings = %v, want %v", got, want)
 	}
 
 	// Page of another tenant must be refused.

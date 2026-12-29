@@ -130,6 +130,9 @@ type PageConfig struct {
     Env            map[string]string
     Secret         map[string]string
 
+    // 내부망 서버로의 연결. Secret 은 이름으로만 참조합니다 (pkg/binding, 6장).
+    Bindings       []binding.Binding
+
     LogsEnabled    *bool             // hub 로의 로그 전송 여부 (nil 이면 전역 설정 따름. 9장 참조)
 }
 
@@ -662,6 +665,14 @@ flowchart TB
   (page 별 worker + 각자의 compatibility 설정/`Env`·`Secret` binding/ASSETS/tails).
   `Env` 와 `Secret` 은 worker 코드에서 동일하게 env binding 으로 접근하며, 차이는 로깅 시
   Secret 값의 자동 redaction 뿐입니다 (9.4).
+- workerd 의 global outbound 는 사설 주소를 거부합니다. page 가 내부 서버에 접속하는 유일한 방법은
+  `PageConfig.Bindings` 이고, 각 binding 은 **지정된 주소 하나**로만 연결됩니다 (`pkg/binding`).
+  종류는 `hyperdrive`(PostgreSQL), `tcp`, `http` 이며 workerd 의 `external` service 로 렌더링됩니다.
+  - binding 에는 자격증명을 넣지 않고 Secret 이름만 적습니다. Secret 변경 권한만으로 접속 대상을 바꿀 수 없고,
+    비밀번호는 일반 Secret 과 똑같이 redaction 됩니다.
+  - binding 은 controller 의 page 설정에서만 읽습니다. page 작성자가 만드는 번들에서는 읽지 않습니다.
+  - pooling 은 제공하지 않습니다 (worker 는 socket 을 요청 간에 재사용할 수 없으므로 PgBouncer 등을 앞에 둡니다).
+    worker pod 의 NetworkPolicy 에도 해당 서버로의 egress 를 별도로 허용해야 합니다 (8장).
 - 순수 static page(worker 없음)는 worker 경로로 lease 가 발급되지 않으므로 로드 대상이 아닙니다.
 - shim 은 controller heartbeat 이 5분간 없으면 self-terminate 합니다 (고아 pod 방지).
 
@@ -1149,6 +1160,7 @@ durupages/
 │   │   └── proxy/
 │   ├── queue/                    # Queue 인터페이스 + conformance test
 │   │   └── inmemory/             # 기본 구현
+│   ├── binding/                  # page 의 내부망 연결(Bindings) 정의와 검증
 │   ├── provider/                 # PageProvider 인터페이스 (Tenant/Page)
 │   │   └── postgres/             # 기본 구현
 │   ├── storage/                  # Storage 인터페이스

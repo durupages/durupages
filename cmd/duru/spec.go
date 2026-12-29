@@ -11,6 +11,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/durupages/durupages/pkg/binding"
 )
 
 // The *Spec types mirror the admin API's JSON documents field for field, with
@@ -81,6 +83,7 @@ type pageCfgSpec struct {
 	Env            *map[string]string `json:"env,omitempty"`
 	Secret         *map[string]string `json:"secret,omitempty"`
 	SecretKeys     []string           `json:"secretKeys,omitempty"`
+	Bindings       *[]binding.Binding `json:"bindings,omitempty"`
 	LogsEnabled    *bool              `json:"logsEnabled,omitempty"`
 }
 
@@ -111,6 +114,9 @@ func (p *pageSpec) overlay(src pageSpec) {
 	}
 	if s.Secret != nil {
 		c.Secret = s.Secret
+	}
+	if s.Bindings != nil {
+		c.Bindings = s.Bindings
 	}
 	if s.LogsEnabled != nil {
 		c.LogsEnabled = s.LogsEnabled

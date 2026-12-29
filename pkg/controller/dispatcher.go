@@ -664,7 +664,7 @@ func (s *workerServer) Register(ctx context.Context, req *api.RegisterRequest) (
 	}, nil
 }
 
-// GetPageConfig returns a page's Env/Secret bindings for lazy loading. The
+// GetPageConfig returns a page's Env, Secret and Bindings for lazy loading. The
 // page must belong to the tenant of the caller's worker JWT — Secret values
 // never cross a tenant boundary.
 func (s *workerServer) GetPageConfig(ctx context.Context, req *api.GetPageConfigRequest) (*api.GetPageConfigResponse, error) {
@@ -683,10 +683,17 @@ func (s *workerServer) GetPageConfig(ctx context.Context, req *api.GetPageConfig
 	if page.TenantID != claims.Tenant {
 		return nil, status.Error(codes.PermissionDenied, "controller: page belongs to another tenant")
 	}
-	return &api.GetPageConfigResponse{
+	resp := &api.GetPageConfigResponse{
 		Env:    page.Config.Env,
 		Secret: page.Config.Secret,
-	}, nil
+	}
+	for _, b := range page.Config.Bindings {
+		resp.Bindings = append(resp.Bindings, &api.Binding{
+			Name: b.Name, Type: b.Type, Address: b.Address,
+			Database: b.Database, User: b.User, PasswordSecret: b.PasswordSecret,
+		})
+	}
+	return resp, nil
 }
 
 // Heartbeat streams shim liveness. It updates loaded pages, answers with a
