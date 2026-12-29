@@ -36,8 +36,8 @@ PAGES_DOMAIN="pages.local"
 ROUTER_URL="http://localhost:18080"
 
 # Host-facing connection strings for the deploy CLI (published compose ports).
-PG_DSN="postgres://duru:duru@localhost:55432/duru?sslmode=disable"
-S3_ENDPOINT="http://localhost:59000"
+PG_DSN="postgres://duru:duru@localhost:15432/duru?sslmode=disable"
+S3_ENDPOINT="http://localhost:19000"
 S3_BUCKET="durupages"
 S3_ACCESS_KEY="minioadmin"
 S3_SECRET_KEY="minioadmin"
