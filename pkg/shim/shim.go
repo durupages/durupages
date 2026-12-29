@@ -53,7 +53,17 @@ var heartbeatInterval = 5 * time.Second
 
 // Options configures a Shim.
 type Options struct {
-	TenantID       string
+	// TenantID is the tenant the pod belongs to. Pool is the shared pool it
+	// belongs to instead; it then serves whatever tenant a lease names, each with
+	// a runtime instance of its own. Exactly one of the two is set.
+	TenantID string
+	Pool     string
+	// MaxTenants is how many tenants may have an instance at a time, and
+	// TenantIdle how long one is kept without requests (0 = no limit). Both are
+	// for pods of a shared pool.
+	MaxTenants int
+	TenantIdle time.Duration
+
 	PodName        string
 	ControllerAddr string
 	HubAddr        string
@@ -154,19 +164,13 @@ type Shim struct {
 	proxyLn, assetsLn, tailLn, healthLn net.Listener
 	assetsEndpoint, tailEndpoint        string
 
-	// mu guards deployments and active; current is swapped atomically.
-	mu          sync.Mutex
-	deployments map[string]*deployment // keyed by deploymentID
-	active      map[string]string      // pageID -> deploymentID
-	current     atomic.Pointer[liveInstance]
+	// mu guards tenants and pages. It is never held while taking a tenant's.
+	mu      sync.Mutex
+	tenants map[string]*tenant
+	pages   map[string]*tenant // pageID -> tenant that last loaded it
 
-	// swapMu serializes graceful swaps (loads and evictions).
-	swapMu sync.Mutex
+	roomMu sync.Mutex // serializes makeRoom
 
-	loadingMu sync.Mutex
-	loading   map[string]*loadCall
-
-	redactor  atomic.Pointer[redactor]
 	cor       *correlator
 	emitter   *emitter
 	transport http.RoundTripper
@@ -179,18 +183,12 @@ type Shim struct {
 	terminated atomic.Bool
 }
 
-// liveInstance couples a runtime instance with its shim-tracked in-flight count.
-type liveInstance struct {
-	inst     runtime.Instance
-	inFlight int64
-}
-
 // New validates opts, applies defaults and environment overrides, and binds the
 // four listeners so their addresses are available before Run. It does not start
 // serving.
 func New(opts Options) (*Shim, error) {
-	if opts.TenantID == "" {
-		return nil, errors.New("shim: TenantID required")
+	if (opts.TenantID == "") == (opts.Pool == "") {
+		return nil, errors.New("shim: exactly one of TenantID and Pool required")
 	}
 	if opts.Runtime == nil {
 		return nil, errors.New("shim: Runtime required")
@@ -203,17 +201,16 @@ func New(opts Options) (*Shim, error) {
 	}
 
 	s := &Shim{
-		opts:        opts,
-		now:         opts.Now,
-		minIdle:     opts.MinIdle,
-		cacheMax:    opts.CacheMaxBytes,
-		sweepEvery:  opts.SweepInterval,
-		httpClient:  opts.HTTPClient,
-		logger:      opts.Logger,
-		deployments: map[string]*deployment{},
-		active:      map[string]string{},
-		loading:     map[string]*loadCall{},
-		workerJWT:   opts.WorkerJWT,
+		opts:       opts,
+		now:        opts.Now,
+		minIdle:    opts.MinIdle,
+		cacheMax:   opts.CacheMaxBytes,
+		sweepEvery: opts.SweepInterval,
+		httpClient: opts.HTTPClient,
+		logger:     opts.Logger,
+		tenants:    map[string]*tenant{},
+		pages:      map[string]*tenant{},
+		workerJWT:  opts.WorkerJWT,
 	}
 	if s.now == nil {
 		s.now = time.Now
@@ -232,11 +229,14 @@ func New(opts Options) (*Shim, error) {
 	}
 	s.cor = newCorrelator(s.now)
 	s.emitter = newEmitter(opts.LogClient, opts.LogWriter)
-	s.redactor.Store(newRedactor())
 	s.transport = &http.Transport{
 		MaxIdleConns:        100,
 		MaxIdleConnsPerHost: 100,
 		DisableKeepAlives:   opts.DisableKeepAlives,
+	}
+
+	if opts.TenantID != "" {
+		s.tenants[opts.TenantID] = s.newTenant(opts.TenantID, opts.BundleDir)
 	}
 
 	if err := os.MkdirAll(opts.BundleDir, 0o700); err != nil {
@@ -307,6 +307,8 @@ func (s *Shim) Run(ctx context.Context) error {
 	wg.Add(1)
 	go func() { defer wg.Done(); s.runSweep(ctx) }()
 	wg.Add(1)
+	go func() { defer wg.Done(); s.runIdleStop(ctx) }()
+	wg.Add(1)
 	go func() { defer wg.Done(); s.cor.janitor(ctx) }()
 	wg.Add(1)
 	go func() { defer wg.Done(); s.emitter.run(ctx) }()
@@ -319,15 +321,28 @@ func (s *Shim) Run(ctx context.Context) error {
 		_ = srv.Shutdown(shutCtx)
 	}
 	shutCancel()
-	if li := s.current.Load(); li != nil {
-		_ = li.inst.Close()
-	}
+	s.closeAll()
 	wg.Wait()
 
 	if s.terminated.Load() {
 		return errors.New("shim: self-terminated after heartbeat outage")
 	}
 	return nil
+}
+
+// closeAll closes the instances of all tenants. Each waits for its process, so do
+// it side by side.
+func (s *Shim) closeAll() {
+	var wg sync.WaitGroup
+	for _, t := range s.allTenants() {
+		t.mu.Lock()
+		li := t.current
+		t.mu.Unlock()
+		if li != nil {
+			wg.Go(func() { _ = li.inst.Close() })
+		}
+	}
+	wg.Wait()
 }
 
 // selfTerminate is invoked when the controller heartbeat has been failing for

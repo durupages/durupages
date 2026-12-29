@@ -28,9 +28,9 @@ func TestEvictSupersededDeployment(t *testing.T) {
 
 	// Not yet idle enough: nothing evicted.
 	h.shim.sweep(h.ctx)
-	h.shim.mu.Lock()
-	_, stillThere := h.shim.deployments["dep1"]
-	h.shim.mu.Unlock()
+	h.shim.tenant("acme").mu.Lock()
+	_, stillThere := h.shim.tenant("acme").deployments["dep1"]
+	h.shim.tenant("acme").mu.Unlock()
 	if !stillThere {
 		t.Fatal("dep1 evicted before MinIdle elapsed")
 	}
@@ -39,10 +39,10 @@ func TestEvictSupersededDeployment(t *testing.T) {
 	h.clock.advance(2 * time.Hour)
 	h.shim.sweep(h.ctx)
 
-	h.shim.mu.Lock()
-	_, gone := h.shim.deployments["dep1"]
-	activeDep2 := h.shim.active["blog"]
-	h.shim.mu.Unlock()
+	h.shim.tenant("acme").mu.Lock()
+	_, gone := h.shim.tenant("acme").deployments["dep1"]
+	activeDep2 := h.shim.tenant("acme").active["blog"]
+	h.shim.tenant("acme").mu.Unlock()
 	if gone {
 		t.Error("dep1 not evicted after MinIdle")
 	}
@@ -79,11 +79,11 @@ func TestEvictOverBudget(t *testing.T) {
 	h.clock.advance(2 * time.Hour)
 	h.shim.sweep(h.ctx)
 
-	h.shim.mu.Lock()
-	_, blogActive := h.shim.active["blog"]
-	_, shopActive := h.shim.active["shop"]
-	_, blogDep := h.shim.deployments["depB"]
-	h.shim.mu.Unlock()
+	h.shim.tenant("acme").mu.Lock()
+	_, blogActive := h.shim.tenant("acme").active["blog"]
+	_, shopActive := h.shim.tenant("acme").active["shop"]
+	_, blogDep := h.shim.tenant("acme").deployments["depB"]
+	h.shim.tenant("acme").mu.Unlock()
 
 	if blogActive || blogDep {
 		t.Error("LRU (blog) not evicted under budget pressure")

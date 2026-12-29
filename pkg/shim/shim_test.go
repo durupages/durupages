@@ -135,9 +135,9 @@ func TestDeploymentChangeSwaps(t *testing.T) {
 	if h.rt.launchCount() != 2 {
 		t.Fatalf("launchCount = %d, want 2", h.rt.launchCount())
 	}
-	h.shim.mu.Lock()
-	active := h.shim.active["blog"]
-	h.shim.mu.Unlock()
+	h.shim.tenant("acme").mu.Lock()
+	active := h.shim.tenant("acme").active["blog"]
+	h.shim.tenant("acme").mu.Unlock()
 	if active != "dep2" {
 		t.Errorf("active blog deployment = %q, want dep2", active)
 	}

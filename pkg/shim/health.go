@@ -6,12 +6,12 @@ package shim
 import (
 	"encoding/json"
 	"net/http"
-	"sync/atomic"
 )
 
 // healthResponse is the /healthz body the controller reconcile loop reads.
 type healthResponse struct {
 	TenantID    string            `json:"tenantId"`
+	Pool        string            `json:"pool,omitempty"`
 	State       string            `json:"state"`
 	InFlight    int64             `json:"inFlight"`
 	LoadedPages map[string]string `json:"loadedPages"`
@@ -27,19 +27,16 @@ func (s *Shim) healthMux() http.Handler {
 }
 
 func (s *Shim) handleHealthz(w http.ResponseWriter, r *http.Request) {
-	inFlight := int64(0)
-	if li := s.current.Load(); li != nil {
-		inFlight = atomic.LoadInt64(&li.inFlight)
-	}
-	s.mu.Lock()
-	loaded := make(map[string]string, len(s.active))
-	for pageID, depID := range s.active {
-		loaded[pageID] = depID
-	}
-	s.mu.Unlock()
+	loaded := map[string]string{}
+	inFlight, _ := s.eachTenant(func(_ *tenant, pages map[string]string) {
+		for pageID, depID := range pages {
+			loaded[pageID] = depID
+		}
+	})
 
 	resp := healthResponse{
 		TenantID:    s.opts.TenantID,
+		Pool:        s.opts.Pool,
 		State:       s.state(inFlight),
 		InFlight:    inFlight,
 		LoadedPages: loaded,

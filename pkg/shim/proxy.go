@@ -8,7 +8,6 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
-	"sync/atomic"
 	"time"
 
 	"github.com/durupages/durupages/pkg/api"
@@ -53,14 +52,17 @@ func (s *Shim) serveProxy(w http.ResponseWriter, r *http.Request) {
 				"requestId", requestIDOf(r))...)
 		return
 	}
-	if claims.TenantID != s.opts.TenantID {
+	if claims.Pool != s.opts.Pool || (s.opts.Pool == "" && claims.TenantID != s.opts.TenantID) {
 		s.httpError(w, r, http.StatusForbidden, "tenant mismatch", logMsgProxyRejected,
 			slog.String("requestId", claims.RequestID),
 			slog.String("tenantId", s.opts.TenantID),
 			slog.String("leaseTenantId", claims.TenantID),
+			slog.String("pool", s.opts.Pool),
+			slog.String("leasePool", claims.Pool),
 			slog.String("pageId", claims.PageID))
 		return
 	}
+	t := s.tenant(claims.TenantID)
 	if hp := r.Header.Get(api.HeaderPage); hp != claims.PageID {
 		s.httpError(w, r, http.StatusForbidden, "page mismatch", logMsgProxyRejected,
 			slog.String("requestId", claims.RequestID),
@@ -84,8 +86,9 @@ func (s *Shim) serveProxy(w http.ResponseWriter, r *http.Request) {
 
 	// Tag the context so the bundle load path can stamp the same requestId on
 	// its own log lines (the load is where the interesting failures live).
-	ctx := withRequestID(r.Context(), requestID)
-	if err := s.ensureLoaded(ctx, pageID, deploymentID); err != nil {
+	ctx := withLease(withRequestID(r.Context(), requestID), leaseTok)
+	li, err := t.acquire(ctx, pageID, deploymentID)
+	if err != nil {
 		s.httpError(w, r, http.StatusBadGateway, "load failed", logMsgLoadFailed,
 			slog.String("requestId", requestID),
 			slog.String("tenantId", claims.TenantID),
@@ -95,28 +98,15 @@ func (s *Shim) serveProxy(w http.ResponseWriter, r *http.Request) {
 			slog.String("error", err.Error()))
 		return
 	}
-	li := s.current.Load()
-	if li == nil {
-		s.httpError(w, r, http.StatusServiceUnavailable, "no instance", logMsgProxyFailed,
-			slog.String("requestId", requestID),
-			slog.String("tenantId", claims.TenantID),
-			slog.String("pageId", pageID),
-			slog.String("deploymentId", deploymentID),
-			slog.String("reason", "no runtime instance after load"))
-		return
-	}
+	defer t.release(li, deploymentID)
 
 	s.cor.expect(requestID)
-
-	atomic.AddInt64(&li.inFlight, 1)
-	defer atomic.AddInt64(&li.inFlight, -1)
 
 	start := s.now()
 	status := s.forward(w, r, li.inst.Endpoint(), pageID, requestID, deploymentID, claims.TenantID)
 	wall := s.now().Sub(start)
 
-	s.touch(deploymentID)
-	s.recordUsage(r, claims, deploymentID, status, start, wall, requestID)
+	s.recordUsage(r, t, claims, deploymentID, status, start, wall, requestID)
 }
 
 // forward proxies r to the runtime instance at endpoint, injecting the trusted
@@ -165,10 +155,10 @@ func (s *Shim) forward(w http.ResponseWriter, r *http.Request, endpoint, pageID,
 
 // recordUsage builds, redacts and emits the RequestUsage event, merging the
 // correlated tail trace (cpu time, logs, exceptions) when it arrives in time.
-func (s *Shim) recordUsage(r *http.Request, claims *workerauth.LeaseClaims, deploymentID string, status int, start time.Time, wall time.Duration, requestID string) {
+func (s *Shim) recordUsage(r *http.Request, t *tenant, claims *workerauth.LeaseClaims, deploymentID string, status int, start time.Time, wall time.Duration, requestID string) {
 	u := usage.RequestUsage{
 		RequestID:    requestID,
-		TenantID:     s.opts.TenantID,
+		TenantID:     t.id,
 		PageID:       claims.PageID,
 		DeploymentID: deploymentID,
 		WorkerPod:    s.opts.PodName,
@@ -190,9 +180,7 @@ func (s *Shim) recordUsage(r *http.Request, claims *workerauth.LeaseClaims, depl
 		u.Exceptions = trace.Exceptions
 	}
 
-	if rd := s.redactor.Load(); rd != nil {
-		rd.apply(&u)
-	}
+	t.redactor.Load().apply(&u)
 	// A 5xx the worker itself produced is not a shim failure, so none of the
 	// error paths above logged it -- yet from the outside it is indistinguishable
 	// from one, and the router can only report "the worker returned 5xx".
@@ -202,7 +190,7 @@ func (s *Shim) recordUsage(r *http.Request, claims *workerauth.LeaseClaims, depl
 	if status >= 500 {
 		s.log().Error(logMsgWorkerError,
 			slog.String("requestId", requestID),
-			slog.String("tenantId", s.opts.TenantID),
+			slog.String("tenantId", t.id),
 			slog.String("pageId", claims.PageID),
 			slog.String("deploymentId", deploymentID),
 			slog.Int("status", status),

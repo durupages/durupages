@@ -715,3 +715,39 @@ func TestValidParam(t *testing.T) {
 		}
 	}
 }
+
+// A pod of a shared pool gets the bundle its lease names and no other.
+func TestPoolNeedsLease(t *testing.T) {
+	f := newFixture(t, "", 0)
+	lease := func(change func(*workerauth.LeaseClaims)) string {
+		c := workerauth.LeaseClaims{LeaseID: "l", TenantID: testTenant, PageID: testPage, DeploymentID: testDeployment, Pool: "free"}
+		change(&c)
+		tok, err := workerauth.IssueLease(f.priv, c, time.Minute)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tok
+	}
+	pod, err := workerauth.IssueClaims(f.priv, workerauth.Claims{Pod: "p", Pool: "free"}, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	valid := lease(func(*workerauth.LeaseClaims) {})
+	for name, tc := range map[string]struct {
+		token, lease string
+		want         int
+	}{
+		"its lease":          {pod, valid, http.StatusOK},
+		"no lease":           {pod, "", http.StatusForbidden},
+		"another page":       {pod, lease(func(c *workerauth.LeaseClaims) { c.PageID = "other" }), http.StatusForbidden},
+		"another deployment": {pod, lease(func(c *workerauth.LeaseClaims) { c.DeploymentID = "other" }), http.StatusForbidden},
+		"another tenant":     {pod, lease(func(c *workerauth.LeaseClaims) { c.TenantID = "other" }), http.StatusForbidden},
+		"another pool":       {pod, lease(func(c *workerauth.LeaseClaims) { c.Pool = "other" }), http.StatusForbidden},
+		"a lease as token":   {valid, valid, http.StatusUnauthorized},
+	} {
+		rec := doGetWithHeaders(f, bundleURL(testTenant, testPage, testDeployment, "bundle.tar"), tc.token, map[string]string{"X-DuruPages-Lease": tc.lease})
+		if rec.Code != tc.want {
+			t.Errorf("%s: status %d, want %d", name, rec.Code, tc.want)
+		}
+	}
+}

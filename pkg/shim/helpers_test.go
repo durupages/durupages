@@ -89,7 +89,7 @@ func (f *fakeRuntime) Launch(ctx context.Context, spec runtime.InstanceSpec) (ru
 		w.WriteHeader(http.StatusOK)
 		fmt.Fprintf(w, "ok:%s", r.Header.Get(api.HeaderPage))
 	}))
-	inst := &fakeInstance{srv: srv, endpoint: srv.Listener.Addr().String()}
+	inst := &fakeInstance{srv: srv, endpoint: srv.Listener.Addr().String(), exitCh: make(chan struct{})}
 	f.mu.Lock()
 	f.instances = append(f.instances, inst)
 	f.mu.Unlock()
@@ -135,7 +135,13 @@ type fakeInstance struct {
 	inFlight func() int
 	closed   bool
 	drained  bool
+	exitOnce sync.Once
+	exitCh   chan struct{}
 }
+
+// exit makes the instance behave like a process that died.
+func (i *fakeInstance) exit()                   { i.exitOnce.Do(func() { close(i.exitCh) }); i.srv.Close() }
+func (i *fakeInstance) Exited() <-chan struct{} { return i.exitCh }
 
 func (i *fakeInstance) Endpoint() string                    { return i.endpoint }
 func (i *fakeInstance) WaitReady(ctx context.Context) error { return nil }
@@ -399,6 +405,7 @@ type hubMux struct {
 	mu        sync.Mutex
 	bundles   map[string][]byte // "tenant/page/dep" -> tar
 	auth      []string
+	leases    []string // X-DuruPages-Lease seen on each fetch
 	requestID []string // X-DuruPages-Request-Id seen on each fetch
 }
 
@@ -429,6 +436,7 @@ func (h *hubMux) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.mu.Lock()
 	tarBytes, ok := h.bundles[key]
 	h.auth = append(h.auth, r.Header.Get("Authorization"))
+	h.leases = append(h.leases, r.Header.Get(api.HeaderLease))
 	h.requestID = append(h.requestID, r.Header.Get(api.HeaderRequestID))
 	h.mu.Unlock()
 	if !ok {
@@ -444,6 +452,9 @@ type harnessOpts struct {
 	sendDrain   bool
 	runtimeHook func(spec runtime.InstanceSpec, w http.ResponseWriter, r *http.Request)
 	tenantID    string
+	pool        string // instead of tenantID
+	maxTenants  int
+	tenantIdle  time.Duration
 	minIdle     time.Duration
 	cacheMax    int64
 	sweep       time.Duration
@@ -468,12 +479,15 @@ func newHarness(t *testing.T, ho harnessOpts) (*harness, *hubMux) {
 	opsBuf := &syncBuffer{}
 
 	tenant := ho.tenantID
-	if tenant == "" {
+	if tenant == "" && ho.pool == "" {
 		tenant = "acme"
 	}
 
 	opts := Options{
 		TenantID:      tenant,
+		Pool:          ho.pool,
+		MaxTenants:    ho.maxTenants,
+		TenantIdle:    ho.tenantIdle,
 		PodName:       "pod-1",
 		HubAddr:       hub.URL,
 		WorkerJWT:     "worker-jwt",
@@ -535,6 +549,19 @@ func (h *harness) lease(page, dep, requestID string) string {
 		PageID:       page,
 		DeploymentID: dep,
 		RequestID:    requestID,
+	}, time.Minute)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	return tok
+}
+
+// poolLease issues a lease as the controller does for a shared pool.
+func (h *harness) poolLease(tenant, page, dep string) string {
+	h.t.Helper()
+	tok, err := workerauth.IssueLease(h.priv, workerauth.LeaseClaims{
+		LeaseID: "lease-1", TenantID: tenant, PageID: page, DeploymentID: dep,
+		RequestID: "req-" + page, Pool: h.shim.opts.Pool,
 	}, time.Minute)
 	if err != nil {
 		h.t.Fatal(err)

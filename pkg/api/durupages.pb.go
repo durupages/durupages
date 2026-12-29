@@ -517,8 +517,11 @@ func (*ReleaseSlotResponse) Descriptor() ([]byte, []int) {
 }
 
 type GetPageConfigRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	PageId        string                 `protobuf:"bytes,1,opt,name=page_id,json=pageId,proto3" json:"page_id,omitempty"`
+	state  protoimpl.MessageState `protogen:"open.v1"`
+	PageId string                 `protobuf:"bytes,1,opt,name=page_id,json=pageId,proto3" json:"page_id,omitempty"`
+	// lease is the signed lease of a request for the page. Pods of a shared pool
+	// must send it; their worker JWT names no tenant.
+	Lease         string `protobuf:"bytes,2,opt,name=lease,proto3" json:"lease,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -556,6 +559,13 @@ func (*GetPageConfigRequest) Descriptor() ([]byte, []int) {
 func (x *GetPageConfigRequest) GetPageId() string {
 	if x != nil {
 		return x.PageId
+	}
+	return ""
+}
+
+func (x *GetPageConfigRequest) GetLease() string {
+	if x != nil {
+		return x.Lease
 	}
 	return ""
 }
@@ -706,10 +716,117 @@ func (x *Binding) GetPasswordSecret() string {
 	return ""
 }
 
+type JoinRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	Pool  string                 `protobuf:"bytes,1,opt,name=pool,proto3" json:"pool,omitempty"`
+	// service_account_token proves which pod asks: a Kubernetes token bound to it.
+	ServiceAccountToken string `protobuf:"bytes,2,opt,name=service_account_token,json=serviceAccountToken,proto3" json:"service_account_token,omitempty"`
+	unknownFields       protoimpl.UnknownFields
+	sizeCache           protoimpl.SizeCache
+}
+
+func (x *JoinRequest) Reset() {
+	*x = JoinRequest{}
+	mi := &file_pkg_api_durupages_proto_msgTypes[11]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *JoinRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*JoinRequest) ProtoMessage() {}
+
+func (x *JoinRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_pkg_api_durupages_proto_msgTypes[11]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use JoinRequest.ProtoReflect.Descriptor instead.
+func (*JoinRequest) Descriptor() ([]byte, []int) {
+	return file_pkg_api_durupages_proto_rawDescGZIP(), []int{11}
+}
+
+func (x *JoinRequest) GetPool() string {
+	if x != nil {
+		return x.Pool
+	}
+	return ""
+}
+
+func (x *JoinRequest) GetServiceAccountToken() string {
+	if x != nil {
+		return x.ServiceAccountToken
+	}
+	return ""
+}
+
+type JoinResponse struct {
+	state     protoimpl.MessageState `protogen:"open.v1"`
+	WorkerJwt string                 `protobuf:"bytes,1,opt,name=worker_jwt,json=workerJwt,proto3" json:"worker_jwt,omitempty"`
+	// lease_public_key verifies leases (raw Ed25519).
+	LeasePublicKey []byte `protobuf:"bytes,2,opt,name=lease_public_key,json=leasePublicKey,proto3" json:"lease_public_key,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
+}
+
+func (x *JoinResponse) Reset() {
+	*x = JoinResponse{}
+	mi := &file_pkg_api_durupages_proto_msgTypes[12]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *JoinResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*JoinResponse) ProtoMessage() {}
+
+func (x *JoinResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_pkg_api_durupages_proto_msgTypes[12]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use JoinResponse.ProtoReflect.Descriptor instead.
+func (*JoinResponse) Descriptor() ([]byte, []int) {
+	return file_pkg_api_durupages_proto_rawDescGZIP(), []int{12}
+}
+
+func (x *JoinResponse) GetWorkerJwt() string {
+	if x != nil {
+		return x.WorkerJwt
+	}
+	return ""
+}
+
+func (x *JoinResponse) GetLeasePublicKey() []byte {
+	if x != nil {
+		return x.LeasePublicKey
+	}
+	return nil
+}
+
 type RegisterRequest struct {
-	state    protoimpl.MessageState `protogen:"open.v1"`
-	TenantId string                 `protobuf:"bytes,1,opt,name=tenant_id,json=tenantId,proto3" json:"tenant_id,omitempty"`
-	PodName  string                 `protobuf:"bytes,2,opt,name=pod_name,json=podName,proto3" json:"pod_name,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// tenant_id is empty for a pod of a shared pool.
+	TenantId string `protobuf:"bytes,1,opt,name=tenant_id,json=tenantId,proto3" json:"tenant_id,omitempty"`
+	PodName  string `protobuf:"bytes,2,opt,name=pod_name,json=podName,proto3" json:"pod_name,omitempty"`
 	// endpoint the shim serves requests on (host:port).
 	Endpoint      string `protobuf:"bytes,3,opt,name=endpoint,proto3" json:"endpoint,omitempty"`
 	unknownFields protoimpl.UnknownFields
@@ -718,7 +835,7 @@ type RegisterRequest struct {
 
 func (x *RegisterRequest) Reset() {
 	*x = RegisterRequest{}
-	mi := &file_pkg_api_durupages_proto_msgTypes[11]
+	mi := &file_pkg_api_durupages_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -730,7 +847,7 @@ func (x *RegisterRequest) String() string {
 func (*RegisterRequest) ProtoMessage() {}
 
 func (x *RegisterRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_pkg_api_durupages_proto_msgTypes[11]
+	mi := &file_pkg_api_durupages_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -743,7 +860,7 @@ func (x *RegisterRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RegisterRequest.ProtoReflect.Descriptor instead.
 func (*RegisterRequest) Descriptor() ([]byte, []int) {
-	return file_pkg_api_durupages_proto_rawDescGZIP(), []int{11}
+	return file_pkg_api_durupages_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *RegisterRequest) GetTenantId() string {
@@ -776,7 +893,7 @@ type RegisterResponse struct {
 
 func (x *RegisterResponse) Reset() {
 	*x = RegisterResponse{}
-	mi := &file_pkg_api_durupages_proto_msgTypes[12]
+	mi := &file_pkg_api_durupages_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -788,7 +905,7 @@ func (x *RegisterResponse) String() string {
 func (*RegisterResponse) ProtoMessage() {}
 
 func (x *RegisterResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_pkg_api_durupages_proto_msgTypes[12]
+	mi := &file_pkg_api_durupages_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -801,7 +918,7 @@ func (x *RegisterResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RegisterResponse.ProtoReflect.Descriptor instead.
 func (*RegisterResponse) Descriptor() ([]byte, []int) {
-	return file_pkg_api_durupages_proto_rawDescGZIP(), []int{12}
+	return file_pkg_api_durupages_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *RegisterResponse) GetHeartbeatIntervalSeconds() int64 {
@@ -812,16 +929,18 @@ func (x *RegisterResponse) GetHeartbeatIntervalSeconds() int64 {
 }
 
 type LoadedPage struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	PageId        string                 `protobuf:"bytes,1,opt,name=page_id,json=pageId,proto3" json:"page_id,omitempty"`
-	DeploymentId  string                 `protobuf:"bytes,2,opt,name=deployment_id,json=deploymentId,proto3" json:"deployment_id,omitempty"`
+	state        protoimpl.MessageState `protogen:"open.v1"`
+	PageId       string                 `protobuf:"bytes,1,opt,name=page_id,json=pageId,proto3" json:"page_id,omitempty"`
+	DeploymentId string                 `protobuf:"bytes,2,opt,name=deployment_id,json=deploymentId,proto3" json:"deployment_id,omitempty"`
+	// tenant_id is set by pods of a shared pool.
+	TenantId      string `protobuf:"bytes,3,opt,name=tenant_id,json=tenantId,proto3" json:"tenant_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *LoadedPage) Reset() {
 	*x = LoadedPage{}
-	mi := &file_pkg_api_durupages_proto_msgTypes[13]
+	mi := &file_pkg_api_durupages_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -833,7 +952,7 @@ func (x *LoadedPage) String() string {
 func (*LoadedPage) ProtoMessage() {}
 
 func (x *LoadedPage) ProtoReflect() protoreflect.Message {
-	mi := &file_pkg_api_durupages_proto_msgTypes[13]
+	mi := &file_pkg_api_durupages_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -846,7 +965,7 @@ func (x *LoadedPage) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use LoadedPage.ProtoReflect.Descriptor instead.
 func (*LoadedPage) Descriptor() ([]byte, []int) {
-	return file_pkg_api_durupages_proto_rawDescGZIP(), []int{13}
+	return file_pkg_api_durupages_proto_rawDescGZIP(), []int{15}
 }
 
 func (x *LoadedPage) GetPageId() string {
@@ -863,6 +982,13 @@ func (x *LoadedPage) GetDeploymentId() string {
 	return ""
 }
 
+func (x *LoadedPage) GetTenantId() string {
+	if x != nil {
+		return x.TenantId
+	}
+	return ""
+}
+
 type HeartbeatRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// state: "ready" | "serving" | "idle" | "draining".
@@ -875,7 +1001,7 @@ type HeartbeatRequest struct {
 
 func (x *HeartbeatRequest) Reset() {
 	*x = HeartbeatRequest{}
-	mi := &file_pkg_api_durupages_proto_msgTypes[14]
+	mi := &file_pkg_api_durupages_proto_msgTypes[16]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -887,7 +1013,7 @@ func (x *HeartbeatRequest) String() string {
 func (*HeartbeatRequest) ProtoMessage() {}
 
 func (x *HeartbeatRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_pkg_api_durupages_proto_msgTypes[14]
+	mi := &file_pkg_api_durupages_proto_msgTypes[16]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -900,7 +1026,7 @@ func (x *HeartbeatRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HeartbeatRequest.ProtoReflect.Descriptor instead.
 func (*HeartbeatRequest) Descriptor() ([]byte, []int) {
-	return file_pkg_api_durupages_proto_rawDescGZIP(), []int{14}
+	return file_pkg_api_durupages_proto_rawDescGZIP(), []int{16}
 }
 
 func (x *HeartbeatRequest) GetState() string {
@@ -936,7 +1062,7 @@ type HeartbeatResponse struct {
 
 func (x *HeartbeatResponse) Reset() {
 	*x = HeartbeatResponse{}
-	mi := &file_pkg_api_durupages_proto_msgTypes[15]
+	mi := &file_pkg_api_durupages_proto_msgTypes[17]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -948,7 +1074,7 @@ func (x *HeartbeatResponse) String() string {
 func (*HeartbeatResponse) ProtoMessage() {}
 
 func (x *HeartbeatResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_pkg_api_durupages_proto_msgTypes[15]
+	mi := &file_pkg_api_durupages_proto_msgTypes[17]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -961,7 +1087,7 @@ func (x *HeartbeatResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HeartbeatResponse.ProtoReflect.Descriptor instead.
 func (*HeartbeatResponse) Descriptor() ([]byte, []int) {
-	return file_pkg_api_durupages_proto_rawDescGZIP(), []int{15}
+	return file_pkg_api_durupages_proto_rawDescGZIP(), []int{17}
 }
 
 func (x *HeartbeatResponse) GetDrain() bool {
@@ -991,7 +1117,7 @@ type IngestBatch struct {
 
 func (x *IngestBatch) Reset() {
 	*x = IngestBatch{}
-	mi := &file_pkg_api_durupages_proto_msgTypes[16]
+	mi := &file_pkg_api_durupages_proto_msgTypes[18]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1003,7 +1129,7 @@ func (x *IngestBatch) String() string {
 func (*IngestBatch) ProtoMessage() {}
 
 func (x *IngestBatch) ProtoReflect() protoreflect.Message {
-	mi := &file_pkg_api_durupages_proto_msgTypes[16]
+	mi := &file_pkg_api_durupages_proto_msgTypes[18]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1016,7 +1142,7 @@ func (x *IngestBatch) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use IngestBatch.ProtoReflect.Descriptor instead.
 func (*IngestBatch) Descriptor() ([]byte, []int) {
-	return file_pkg_api_durupages_proto_rawDescGZIP(), []int{16}
+	return file_pkg_api_durupages_proto_rawDescGZIP(), []int{18}
 }
 
 func (x *IngestBatch) GetBatchId() int64 {
@@ -1049,7 +1175,7 @@ type IngestAck struct {
 
 func (x *IngestAck) Reset() {
 	*x = IngestAck{}
-	mi := &file_pkg_api_durupages_proto_msgTypes[17]
+	mi := &file_pkg_api_durupages_proto_msgTypes[19]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1061,7 +1187,7 @@ func (x *IngestAck) String() string {
 func (*IngestAck) ProtoMessage() {}
 
 func (x *IngestAck) ProtoReflect() protoreflect.Message {
-	mi := &file_pkg_api_durupages_proto_msgTypes[17]
+	mi := &file_pkg_api_durupages_proto_msgTypes[19]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1074,7 +1200,7 @@ func (x *IngestAck) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use IngestAck.ProtoReflect.Descriptor instead.
 func (*IngestAck) Descriptor() ([]byte, []int) {
-	return file_pkg_api_durupages_proto_rawDescGZIP(), []int{17}
+	return file_pkg_api_durupages_proto_rawDescGZIP(), []int{19}
 }
 
 func (x *IngestAck) GetBatchId() int64 {
@@ -1093,7 +1219,7 @@ type AcquireSlotEvent_Queued struct {
 
 func (x *AcquireSlotEvent_Queued) Reset() {
 	*x = AcquireSlotEvent_Queued{}
-	mi := &file_pkg_api_durupages_proto_msgTypes[18]
+	mi := &file_pkg_api_durupages_proto_msgTypes[20]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1105,7 +1231,7 @@ func (x *AcquireSlotEvent_Queued) String() string {
 func (*AcquireSlotEvent_Queued) ProtoMessage() {}
 
 func (x *AcquireSlotEvent_Queued) ProtoReflect() protoreflect.Message {
-	mi := &file_pkg_api_durupages_proto_msgTypes[18]
+	mi := &file_pkg_api_durupages_proto_msgTypes[20]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1136,7 +1262,7 @@ type AcquireSlotEvent_Timeout struct {
 
 func (x *AcquireSlotEvent_Timeout) Reset() {
 	*x = AcquireSlotEvent_Timeout{}
-	mi := &file_pkg_api_durupages_proto_msgTypes[19]
+	mi := &file_pkg_api_durupages_proto_msgTypes[21]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1148,7 +1274,7 @@ func (x *AcquireSlotEvent_Timeout) String() string {
 func (*AcquireSlotEvent_Timeout) ProtoMessage() {}
 
 func (x *AcquireSlotEvent_Timeout) ProtoReflect() protoreflect.Message {
-	mi := &file_pkg_api_durupages_proto_msgTypes[19]
+	mi := &file_pkg_api_durupages_proto_msgTypes[21]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1203,9 +1329,10 @@ const file_pkg_api_durupages_proto_rawDesc = "" +
 	"\x05event\"/\n" +
 	"\x12ReleaseSlotRequest\x12\x19\n" +
 	"\blease_id\x18\x01 \x01(\tR\aleaseId\"\x15\n" +
-	"\x13ReleaseSlotResponse\"/\n" +
+	"\x13ReleaseSlotResponse\"E\n" +
 	"\x14GetPageConfigRequest\x12\x17\n" +
-	"\apage_id\x18\x01 \x01(\tR\x06pageId\"\xc6\x02\n" +
+	"\apage_id\x18\x01 \x01(\tR\x06pageId\x12\x14\n" +
+	"\x05lease\x18\x02 \x01(\tR\x05lease\"\xc6\x02\n" +
 	"\x15GetPageConfigResponse\x12>\n" +
 	"\x03env\x18\x01 \x03(\v2,.durupages.v1.GetPageConfigResponse.EnvEntryR\x03env\x12G\n" +
 	"\x06secret\x18\x02 \x03(\v2/.durupages.v1.GetPageConfigResponse.SecretEntryR\x06secret\x121\n" +
@@ -1222,17 +1349,25 @@ const file_pkg_api_durupages_proto_rawDesc = "" +
 	"\aaddress\x18\x03 \x01(\tR\aaddress\x12\x1a\n" +
 	"\bdatabase\x18\x04 \x01(\tR\bdatabase\x12\x12\n" +
 	"\x04user\x18\x05 \x01(\tR\x04user\x12'\n" +
-	"\x0fpassword_secret\x18\x06 \x01(\tR\x0epasswordSecret\"e\n" +
+	"\x0fpassword_secret\x18\x06 \x01(\tR\x0epasswordSecret\"U\n" +
+	"\vJoinRequest\x12\x12\n" +
+	"\x04pool\x18\x01 \x01(\tR\x04pool\x122\n" +
+	"\x15service_account_token\x18\x02 \x01(\tR\x13serviceAccountToken\"W\n" +
+	"\fJoinResponse\x12\x1d\n" +
+	"\n" +
+	"worker_jwt\x18\x01 \x01(\tR\tworkerJwt\x12(\n" +
+	"\x10lease_public_key\x18\x02 \x01(\fR\x0eleasePublicKey\"e\n" +
 	"\x0fRegisterRequest\x12\x1b\n" +
 	"\ttenant_id\x18\x01 \x01(\tR\btenantId\x12\x19\n" +
 	"\bpod_name\x18\x02 \x01(\tR\apodName\x12\x1a\n" +
 	"\bendpoint\x18\x03 \x01(\tR\bendpoint\"P\n" +
 	"\x10RegisterResponse\x12<\n" +
-	"\x1aheartbeat_interval_seconds\x18\x01 \x01(\x03R\x18heartbeatIntervalSeconds\"J\n" +
+	"\x1aheartbeat_interval_seconds\x18\x01 \x01(\x03R\x18heartbeatIntervalSeconds\"g\n" +
 	"\n" +
 	"LoadedPage\x12\x17\n" +
 	"\apage_id\x18\x01 \x01(\tR\x06pageId\x12#\n" +
-	"\rdeployment_id\x18\x02 \x01(\tR\fdeploymentId\"\x82\x01\n" +
+	"\rdeployment_id\x18\x02 \x01(\tR\fdeploymentId\x12\x1b\n" +
+	"\ttenant_id\x18\x03 \x01(\tR\btenantId\"\x82\x01\n" +
 	"\x10HeartbeatRequest\x12\x14\n" +
 	"\x05state\x18\x01 \x01(\tR\x05state\x12\x1b\n" +
 	"\tin_flight\x18\x02 \x01(\x03R\binFlight\x12;\n" +
@@ -1250,8 +1385,9 @@ const file_pkg_api_durupages_proto_rawDesc = "" +
 	"\rRouterService\x12R\n" +
 	"\vResolvePage\x12 .durupages.v1.ResolvePageRequest\x1a!.durupages.v1.ResolvePageResponse\x12Q\n" +
 	"\vAcquireSlot\x12 .durupages.v1.AcquireSlotRequest\x1a\x1e.durupages.v1.AcquireSlotEvent0\x01\x12R\n" +
-	"\vReleaseSlot\x12 .durupages.v1.ReleaseSlotRequest\x1a!.durupages.v1.ReleaseSlotResponse2\x86\x02\n" +
-	"\rWorkerService\x12I\n" +
+	"\vReleaseSlot\x12 .durupages.v1.ReleaseSlotRequest\x1a!.durupages.v1.ReleaseSlotResponse2\xc5\x02\n" +
+	"\rWorkerService\x12=\n" +
+	"\x04Join\x12\x19.durupages.v1.JoinRequest\x1a\x1a.durupages.v1.JoinResponse\x12I\n" +
 	"\bRegister\x12\x1d.durupages.v1.RegisterRequest\x1a\x1e.durupages.v1.RegisterResponse\x12P\n" +
 	"\tHeartbeat\x12\x1e.durupages.v1.HeartbeatRequest\x1a\x1f.durupages.v1.HeartbeatResponse(\x010\x01\x12X\n" +
 	"\rGetPageConfig\x12\".durupages.v1.GetPageConfigRequest\x1a#.durupages.v1.GetPageConfigResponse2N\n" +
@@ -1271,7 +1407,7 @@ func file_pkg_api_durupages_proto_rawDescGZIP() []byte {
 	return file_pkg_api_durupages_proto_rawDescData
 }
 
-var file_pkg_api_durupages_proto_msgTypes = make([]protoimpl.MessageInfo, 22)
+var file_pkg_api_durupages_proto_msgTypes = make([]protoimpl.MessageInfo, 24)
 var file_pkg_api_durupages_proto_goTypes = []any{
 	(*ResolvePageRequest)(nil),       // 0: durupages.v1.ResolvePageRequest
 	(*ResolvePageResponse)(nil),      // 1: durupages.v1.ResolvePageResponse
@@ -1284,43 +1420,47 @@ var file_pkg_api_durupages_proto_goTypes = []any{
 	(*GetPageConfigRequest)(nil),     // 8: durupages.v1.GetPageConfigRequest
 	(*GetPageConfigResponse)(nil),    // 9: durupages.v1.GetPageConfigResponse
 	(*Binding)(nil),                  // 10: durupages.v1.Binding
-	(*RegisterRequest)(nil),          // 11: durupages.v1.RegisterRequest
-	(*RegisterResponse)(nil),         // 12: durupages.v1.RegisterResponse
-	(*LoadedPage)(nil),               // 13: durupages.v1.LoadedPage
-	(*HeartbeatRequest)(nil),         // 14: durupages.v1.HeartbeatRequest
-	(*HeartbeatResponse)(nil),        // 15: durupages.v1.HeartbeatResponse
-	(*IngestBatch)(nil),              // 16: durupages.v1.IngestBatch
-	(*IngestAck)(nil),                // 17: durupages.v1.IngestAck
-	(*AcquireSlotEvent_Queued)(nil),  // 18: durupages.v1.AcquireSlotEvent.Queued
-	(*AcquireSlotEvent_Timeout)(nil), // 19: durupages.v1.AcquireSlotEvent.Timeout
-	nil,                              // 20: durupages.v1.GetPageConfigResponse.EnvEntry
-	nil,                              // 21: durupages.v1.GetPageConfigResponse.SecretEntry
+	(*JoinRequest)(nil),              // 11: durupages.v1.JoinRequest
+	(*JoinResponse)(nil),             // 12: durupages.v1.JoinResponse
+	(*RegisterRequest)(nil),          // 13: durupages.v1.RegisterRequest
+	(*RegisterResponse)(nil),         // 14: durupages.v1.RegisterResponse
+	(*LoadedPage)(nil),               // 15: durupages.v1.LoadedPage
+	(*HeartbeatRequest)(nil),         // 16: durupages.v1.HeartbeatRequest
+	(*HeartbeatResponse)(nil),        // 17: durupages.v1.HeartbeatResponse
+	(*IngestBatch)(nil),              // 18: durupages.v1.IngestBatch
+	(*IngestAck)(nil),                // 19: durupages.v1.IngestAck
+	(*AcquireSlotEvent_Queued)(nil),  // 20: durupages.v1.AcquireSlotEvent.Queued
+	(*AcquireSlotEvent_Timeout)(nil), // 21: durupages.v1.AcquireSlotEvent.Timeout
+	nil,                              // 22: durupages.v1.GetPageConfigResponse.EnvEntry
+	nil,                              // 23: durupages.v1.GetPageConfigResponse.SecretEntry
 }
 var file_pkg_api_durupages_proto_depIdxs = []int32{
 	2,  // 0: durupages.v1.ResolvePageResponse.page:type_name -> durupages.v1.PageInfo
-	18, // 1: durupages.v1.AcquireSlotEvent.queued:type_name -> durupages.v1.AcquireSlotEvent.Queued
+	20, // 1: durupages.v1.AcquireSlotEvent.queued:type_name -> durupages.v1.AcquireSlotEvent.Queued
 	4,  // 2: durupages.v1.AcquireSlotEvent.granted:type_name -> durupages.v1.Lease
-	19, // 3: durupages.v1.AcquireSlotEvent.timeout:type_name -> durupages.v1.AcquireSlotEvent.Timeout
-	20, // 4: durupages.v1.GetPageConfigResponse.env:type_name -> durupages.v1.GetPageConfigResponse.EnvEntry
-	21, // 5: durupages.v1.GetPageConfigResponse.secret:type_name -> durupages.v1.GetPageConfigResponse.SecretEntry
+	21, // 3: durupages.v1.AcquireSlotEvent.timeout:type_name -> durupages.v1.AcquireSlotEvent.Timeout
+	22, // 4: durupages.v1.GetPageConfigResponse.env:type_name -> durupages.v1.GetPageConfigResponse.EnvEntry
+	23, // 5: durupages.v1.GetPageConfigResponse.secret:type_name -> durupages.v1.GetPageConfigResponse.SecretEntry
 	10, // 6: durupages.v1.GetPageConfigResponse.bindings:type_name -> durupages.v1.Binding
-	13, // 7: durupages.v1.HeartbeatRequest.loaded_pages:type_name -> durupages.v1.LoadedPage
+	15, // 7: durupages.v1.HeartbeatRequest.loaded_pages:type_name -> durupages.v1.LoadedPage
 	0,  // 8: durupages.v1.RouterService.ResolvePage:input_type -> durupages.v1.ResolvePageRequest
 	3,  // 9: durupages.v1.RouterService.AcquireSlot:input_type -> durupages.v1.AcquireSlotRequest
 	6,  // 10: durupages.v1.RouterService.ReleaseSlot:input_type -> durupages.v1.ReleaseSlotRequest
-	11, // 11: durupages.v1.WorkerService.Register:input_type -> durupages.v1.RegisterRequest
-	14, // 12: durupages.v1.WorkerService.Heartbeat:input_type -> durupages.v1.HeartbeatRequest
-	8,  // 13: durupages.v1.WorkerService.GetPageConfig:input_type -> durupages.v1.GetPageConfigRequest
-	16, // 14: durupages.v1.LogService.Ingest:input_type -> durupages.v1.IngestBatch
-	1,  // 15: durupages.v1.RouterService.ResolvePage:output_type -> durupages.v1.ResolvePageResponse
-	5,  // 16: durupages.v1.RouterService.AcquireSlot:output_type -> durupages.v1.AcquireSlotEvent
-	7,  // 17: durupages.v1.RouterService.ReleaseSlot:output_type -> durupages.v1.ReleaseSlotResponse
-	12, // 18: durupages.v1.WorkerService.Register:output_type -> durupages.v1.RegisterResponse
-	15, // 19: durupages.v1.WorkerService.Heartbeat:output_type -> durupages.v1.HeartbeatResponse
-	9,  // 20: durupages.v1.WorkerService.GetPageConfig:output_type -> durupages.v1.GetPageConfigResponse
-	17, // 21: durupages.v1.LogService.Ingest:output_type -> durupages.v1.IngestAck
-	15, // [15:22] is the sub-list for method output_type
-	8,  // [8:15] is the sub-list for method input_type
+	11, // 11: durupages.v1.WorkerService.Join:input_type -> durupages.v1.JoinRequest
+	13, // 12: durupages.v1.WorkerService.Register:input_type -> durupages.v1.RegisterRequest
+	16, // 13: durupages.v1.WorkerService.Heartbeat:input_type -> durupages.v1.HeartbeatRequest
+	8,  // 14: durupages.v1.WorkerService.GetPageConfig:input_type -> durupages.v1.GetPageConfigRequest
+	18, // 15: durupages.v1.LogService.Ingest:input_type -> durupages.v1.IngestBatch
+	1,  // 16: durupages.v1.RouterService.ResolvePage:output_type -> durupages.v1.ResolvePageResponse
+	5,  // 17: durupages.v1.RouterService.AcquireSlot:output_type -> durupages.v1.AcquireSlotEvent
+	7,  // 18: durupages.v1.RouterService.ReleaseSlot:output_type -> durupages.v1.ReleaseSlotResponse
+	12, // 19: durupages.v1.WorkerService.Join:output_type -> durupages.v1.JoinResponse
+	14, // 20: durupages.v1.WorkerService.Register:output_type -> durupages.v1.RegisterResponse
+	17, // 21: durupages.v1.WorkerService.Heartbeat:output_type -> durupages.v1.HeartbeatResponse
+	9,  // 22: durupages.v1.WorkerService.GetPageConfig:output_type -> durupages.v1.GetPageConfigResponse
+	19, // 23: durupages.v1.LogService.Ingest:output_type -> durupages.v1.IngestAck
+	16, // [16:24] is the sub-list for method output_type
+	8,  // [8:16] is the sub-list for method input_type
 	8,  // [8:8] is the sub-list for extension type_name
 	8,  // [8:8] is the sub-list for extension extendee
 	0,  // [0:8] is the sub-list for field type_name
@@ -1342,7 +1482,7 @@ func file_pkg_api_durupages_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_pkg_api_durupages_proto_rawDesc), len(file_pkg_api_durupages_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   22,
+			NumMessages:   24,
 			NumExtensions: 0,
 			NumServices:   3,
 		},

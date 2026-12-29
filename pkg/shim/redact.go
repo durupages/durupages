@@ -112,11 +112,11 @@ func (r *redactor) apply(u *usage.RequestUsage) {
 
 // rebuildRedactorLocked rebuilds the Secret-value redactor from every loaded
 // deployment, not only the active ones: a superseded deployment may still be
-// finishing requests. Callers hold s.mu.
-func (s *Shim) rebuildRedactorLocked() {
-	secrets := make([]map[string]string, 0, len(s.deployments))
-	for _, dep := range s.deployments {
+// finishing requests. Callers hold t.mu.
+func (t *tenant) rebuildRedactorLocked() {
+	secrets := make([]map[string]string, 0, len(t.deployments))
+	for _, dep := range t.deployments {
 		secrets = append(secrets, dep.secret)
 	}
-	s.redactor.Store(newRedactor(secrets...))
+	t.redactor.Store(newRedactor(secrets...))
 }

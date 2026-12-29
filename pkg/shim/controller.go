@@ -6,7 +6,6 @@ package shim
 import (
 	"context"
 	"log/slog"
-	"sync/atomic"
 	"time"
 
 	"google.golang.org/grpc/metadata"
@@ -157,17 +156,16 @@ func (s *Shim) heartbeatSession(ctx context.Context, client api.WorkerServiceCli
 
 // heartbeatRequest snapshots the current pod state for a heartbeat.
 func (s *Shim) heartbeatRequest() *api.HeartbeatRequest {
-	inFlight := int64(0)
-	if li := s.current.Load(); li != nil {
-		inFlight = atomic.LoadInt64(&li.inFlight)
-	}
-
-	s.mu.Lock()
-	loaded := make([]*api.LoadedPage, 0, len(s.active))
-	for pageID, depID := range s.active {
-		loaded = append(loaded, &api.LoadedPage{PageId: pageID, DeploymentId: depID})
-	}
-	s.mu.Unlock()
+	var loaded []*api.LoadedPage
+	inFlight, _ := s.eachTenant(func(t *tenant, pages map[string]string) {
+		for pageID, depID := range pages {
+			page := &api.LoadedPage{PageId: pageID, DeploymentId: depID}
+			if s.opts.Pool != "" {
+				page.TenantId = t.id
+			}
+			loaded = append(loaded, page)
+		}
+	})
 
 	return &api.HeartbeatRequest{
 		State:       s.state(inFlight),
@@ -199,7 +197,7 @@ func (s *Shim) state(inFlight int64) string {
 	if inFlight > 0 {
 		return "serving"
 	}
-	if li := s.current.Load(); li != nil {
+	if _, running := s.eachTenant(nil); running > 0 {
 		return "idle"
 	}
 	return "ready"

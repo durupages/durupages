@@ -80,6 +80,9 @@ message ReleaseSlotResponse {}
 // ---------------------------------------------------------------------------
 
 service WorkerService {
+  // Join gives a pod of a shared pool its worker JWT. Pods the controller
+  // creates are born with one.
+  rpc Join(JoinRequest) returns (JoinResponse);
   // Register reports shim startup; the pod becomes Ready immediately after
   // (no bundles are preloaded — loading is lease-driven).
   rpc Register(RegisterRequest) returns (RegisterResponse);
@@ -94,6 +97,9 @@ service WorkerService {
 
 message GetPageConfigRequest {
   string page_id = 1;
+  // lease is the signed lease of a request for the page. Pods of a shared pool
+  // must send it; their worker JWT names no tenant.
+  string lease = 2;
 }
 
 message GetPageConfigResponse {
@@ -113,7 +119,20 @@ message Binding {
   string password_secret = 6;
 }
 
+message JoinRequest {
+  string pool = 1;
+  // service_account_token proves which pod asks: a Kubernetes token bound to it.
+  string service_account_token = 2;
+}
+
+message JoinResponse {
+  string worker_jwt = 1;
+  // lease_public_key verifies leases (raw Ed25519).
+  bytes lease_public_key = 2;
+}
+
 message RegisterRequest {
+  // tenant_id is empty for a pod of a shared pool.
   string tenant_id = 1;
   string pod_name = 2;
   // endpoint the shim serves requests on (host:port).
@@ -127,6 +146,8 @@ message RegisterResponse {
 message LoadedPage {
   string page_id = 1;
   string deployment_id = 2;
+  // tenant_id is set by pods of a shared pool.
+  string tenant_id = 3;
 }
 
 message HeartbeatRequest {

@@ -178,3 +178,35 @@ func TestParseInvalidPEM(t *testing.T) {
 		t.Error("expected error for invalid public PEM")
 	}
 }
+
+func TestPoolClaims(t *testing.T) {
+	pub, priv, err := GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok, err := IssueClaims(priv, Claims{Pod: "p1", Pool: "free"}, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c, err := Verify(pub, tok); err != nil || *c != (Claims{Pod: "p1", Pool: "free"}) {
+		t.Errorf("claims = %+v, %v", c, err)
+	}
+
+	want := LeaseClaims{LeaseID: "l", TenantID: "acme", PageID: "blog", DeploymentID: "d", RequestID: "r", Pool: "free"}
+	lease, err := IssueLease(priv, want, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c, err := VerifyLease(pub, lease); err != nil || *c != want {
+		t.Errorf("lease = %+v, %v", c, err)
+	}
+
+	// The same key signs both, but one must not do for the other: a lease is
+	// good for one page only.
+	if _, err := Verify(pub, lease); err == nil {
+		t.Error("a lease passed as a worker token")
+	}
+	if _, err := VerifyLease(pub, tok); err == nil {
+		t.Error("a worker token passed as a lease")
+	}
+}

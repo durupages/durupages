@@ -268,6 +268,10 @@ func (i *instance) SetInFlightFunc(f func() int) {
 	i.mu.Unlock()
 }
 
+// Exited is closed when the process has ended, for whatever reason. The shim then
+// launches a new instance for the next request.
+func (i *instance) Exited() <-chan struct{} { return i.done }
+
 // WaitReady polls the entry socket until a TCP connect plus a HEAD both
 // succeed, the context is cancelled, or the process exits.
 func (i *instance) WaitReady(ctx context.Context) error {
