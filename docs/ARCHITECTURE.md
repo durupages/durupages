@@ -4,7 +4,7 @@ DuruPages 는 Cloudflare Workerd 를 활용하여 Cloudflare Pages 의 기능(St
 어디서든 self-hosting 할 수 있게 해주는 플랫폼입니다.
 **wrangler 로 빌드/배포되는 Cloudflare Pages 프로젝트 구조를 그대로 사용할 수 있는 것**을 호환성 목표로 합니다.
 
-- Worker engine: [workerd](https://github.com/cloudflare/workerd) (공식 릴리스 — 6.6)
+- Worker engine: [workerd](https://github.com/cloudflare/workerd) (CPU 시간 패치를 더한 빌드 — 6.6)
 - Language: Go
 - Worker 구동 환경: Kubernetes
 - 기본 구현체: Storage = S3, PageProvider = PostgreSQL, Queue = in-memory
@@ -827,22 +827,27 @@ controller 는 상태의 원천을 "k8s 의 실제 pod 목록 + shim 의 자기 
 
 ### 6.6 workerd 와 리소스 제한
 
-worker 이미지는 **공식 workerd 릴리스**를 그대로 사용합니다. 버전은 `Dockerfile` 의 `WORKERD_VERSION` 한 곳에서만
-정하고, e2e·CI·이미지 빌드 워크플로가 모두 이 값을 따릅니다. 버전을 올릴 때는 이 값을 바꾸고 "Build worker image"
-워크플로를 revision 1 로 실행합니다.
+배포하는 worker 이미지에는 **durupages-workerd** 가 들어 있습니다. 공식 workerd 릴리스에 요청별 CPU 시간 측정과 제한만
+패치로 더한 빌드입니다([native/durupages-workerd](../native/durupages-workerd/)). 로컬 개발과 e2e 는 공식 바이너리를 그대로
+씁니다. 버전은 `Dockerfile` 의 `WORKERD_VERSION` 한 곳에서 정합니다.
 
-| 항목 | 상태 | 내용 |
-|---|---|---|
-| isolate(page) 별 메모리 제한 | 동작 | `DURUPAGES_ISOLATE_HEAP_LIMIT_MB` 를 workerd 설정의 `Worker.limits.memoryMb` 로 넘깁니다. JS heap 과 외부 메모리(ArrayBuffer, Wasm)를 합산하고, 초과하면 해당 page 의 요청만 실패한 뒤 isolate 를 새로 시작합니다. 같은 pod 의 다른 page 는 영향을 받지 않습니다 |
-| 요청별 CPU 시간 계측 | 미지원 | workerd 가 trace 의 cpuTime/wallTime 을 0 으로 보고합니다. `RequestUsage.CPUTime` 도 0 입니다 |
-| 요청별 CPU 시간 제한 | 미지원 | workerd 서버의 요청 `LimitEnforcer` 는 메모리 초과만 검사합니다. 한 요청이 CPU 를 오래 쓰면 같은 workerd 의 다른 요청도 기다립니다 |
+| 항목 | 공식 workerd | durupages-workerd | 설정 |
+|---|---|---|---|
+| page 별 메모리 제한 | 동작 | 동작 | `DURUPAGES_ISOLATE_HEAP_LIMIT_MB` (기본 없음) |
+| 요청별 CPU 시간 제한 | 없음 | 동작 | `DURUPAGES_REQUEST_CPU_LIMIT` (기본 30s) |
+| 요청별 CPU 시간 측정 | 항상 0 | 동작 | - |
+| 멀티스레드 | 동작 | 동작 | `DURUPAGES_WORKERD_THREADS` (기본 4) |
 
-- 제한이 없으면(기본값) 메모리가 바닥난 page 가 workerd 프로세스 전체를 종료시킬 수 있습니다. 운영에서는 pod 메모리
-  제한보다 작은 값을 설정하세요.
-- 이전에는 메모리 제한을 위해 workerd 를 패치해 직접 빌드했습니다. 2026-12 릴리스가 같은 기능을 제공하므로 없앴습니다.
-  CPU 계측이나 제한을 위해 다시 직접 빌드해야 한다면 git 기록의 `native/durupages-workerd` 를 참고하세요.
-
----
+- **메모리 제한**은 workerd 설정의 `Worker.limits.memoryMb` 입니다. JS heap 과 외부 메모리(ArrayBuffer, Wasm)를 합산하고,
+  초과하면 해당 page 의 요청만 실패한 뒤 isolate 를 새로 시작합니다. 제한이 없으면 메모리가 바닥난 page 가 workerd 프로세스
+  전체를 종료시킬 수 있으므로, 운영에서는 pod 메모리 제한보다 작은 값을 설정하세요.
+- **CPU 시간 제한**은 무한 루프도 멈춥니다. 그 요청만 500 으로 끝나고(outcome `exceededCpu`) page 의 isolate 는 유지됩니다.
+  모듈 최상위 코드에는 적용되지 않습니다.
+- **멀티스레드**에서는 한 page 가 CPU 를 오래 써도 다른 스레드가 나머지 요청을 처리합니다. workerd 는 연결마다 연결 수가 가장
+  적은 스레드를 고르므로, shim 은 요청마다 새 연결을 엽니다. 동시 요청이 많으면 바쁜 스레드에 배정되는 요청이 있을 수 있고,
+  그 대기 시간은 CPU 시간 제한이 막아 줍니다.
+  - page 는 스레드마다 별도의 isolate 로 실행됩니다. 모듈 전역 변수는 스레드끼리 공유되지 않고, 메모리 제한도 스레드별로 적용됩니다.
+- cgroup 등 OS 계층 계측은 사용하지 않습니다.
 
 ## 7. 내부 API
 
@@ -902,7 +907,7 @@ worker 에서 동작하는 코드는 신뢰할 수 없으므로 다중 방어선
 | Secret 값의 로그 유출 | page 의 `Secret` 값이 console 로그·예외 메시지/스택·이벤트에 나타나면 **shim 이 이벤트 생성 시점에 자동 redaction** — hub 전송·pod log 양쪽 경로 모두 적용 (9.4) |
 | k8s API 접근 | `automountServiceAccountToken: false`, 권한 없는 전용 ServiceAccount |
 | 클러스터 내부망 접근 | NetworkPolicy: worker pod 의 egress 는 외부 인터넷(및 DNS) + **controller·hub 로만** 허용, cluster CIDR 나머지 / metadata endpoint(169.254.169.254) / router·DB·Storage 로의 접근 차단. ingress 는 router·controller 에서만 허용 |
-| 리소스 남용 | page 별 메모리는 workerd 의 isolate 메모리 제한으로 막습니다(6.6, 기본값은 제한 없음). 요청당 CPU 시간 제한은 아직 없습니다. pod resources limits 가 2차 방어선입니다. `RequestTimeout` 은 lease 의 deadline 으로 전달되지만 router 와 shim 이 아직 강제하지 않습니다 |
+| 리소스 남용 | page 별 메모리 제한과 요청별 CPU 시간 제한을 workerd 가 강제합니다(6.6). 멀티스레드로 실행하므로 한 page 가 CPU 를 독점해도 다른 page 는 계속 처리됩니다. pod resources limits 가 2차 방어선입니다. `RequestTimeout` 은 lease 의 deadline 으로 전달되지만 router 와 shim 이 아직 강제하지 않습니다 |
 | 컨테이너 탈출 | `runAsNonRoot`, `readOnlyRootFilesystem`(bundle emptyDir 만 rw), `allowPrivilegeEscalation: false`, seccompProfile `RuntimeDefault`, 모든 capabilities drop. (권장: 노드 지원 시 gVisor/kata RuntimeClass 옵션 제공) |
 | lease 없는 직접 호출 | shim 이 `X-DuruPages-Lease` 서명 검증 후에만 workerd 로 전달. entry dispatcher 의 page 선택은 신뢰되는 shim 이 설정한 `X-DuruPages-Page` 헤더만 사용 (외부 유입 헤더는 제거). ASSETS 포트(:8081)는 workerd loopback 에만 바인딩 |
 
@@ -933,7 +938,7 @@ type RequestUsage struct {
     WorkerPod    string
     Timestamp    time.Time     // 요청 시작 시각
     WallTime     time.Duration // 요청 시작 → 응답 완료
-    CPUTime      time.Duration // 요청이 소비한 CPU 시간 (현재 0, 아래 참조)
+    CPUTime      time.Duration // 요청이 소비한 CPU 시간 (아래 참조)
     Event        Event
     Logs         []LogEntry    // worker 코드의 console.* 출력
     Exceptions   []Exception   // uncaught exception
@@ -970,7 +975,7 @@ type Exception struct {
 |---|---|
 | Timestamp, WallTime, Event | shim 의 proxy 계층 (:8080) 에서 요청/응답을 통과시키며 기록. PageID 는 lease 의 `X-DuruPages-Page` 로 확정 |
 | Logs, Exceptions | workerd **tail 스트림** ([api/trace.h](https://github.com/cloudflare/workerd/blob/main/src/workerd/api/trace.h) 의 `TraceItem`): 번들 생성 시 신뢰되는 내장 tail worker 를 추가하고 **각 page worker** 의 `tails` 로 연결. tail worker 는 TraceItem 의 `logs`(`TraceLog{timestamp, level, message}`), `exceptions`(`TraceException{timestamp, name, message, stack}`), `outcome`, `event`(`FetchEventInfo` — url/method/headers, `FetchResponseInfo` — status)를 shim 의 tail collector(:8082, loopback 전용)로 전달 → shim 이 요청과 상관. Event 는 proxy 계층 값을 우선 사용하고 trace 는 검증용 |
-| CPUTime | 현재 항상 0 입니다. workerd 가 tail trace 의 cpuTime 을 0 으로 보고하기 때문입니다 (6.6). OS(cgroup) 계층 계측은 사용하지 않습니다 |
+| CPUTime | **workerd(tail trace) 에서 수집** — durupages-workerd 가 JavaScript 실행 구간의 스레드 CPU 시간을 요청별로 더합니다. isolate lock 을 쥔 동안만 재므로 동시 요청이 섞이지 않습니다. 공식 workerd 에서는 0 입니다 (6.6) |
 
 - 요청과 무관한 workerd 프로세스 레벨 stdout/stderr(기동 로그 등)는 shim 이 child pipe 로 캡처해
   자신의 stderr 로 이어써서 **pod log** 로 남깁니다 (RequestUsage 에는 포함하지 않음). workerd 는 page 의
@@ -1095,7 +1100,9 @@ worker pod 의 설정은 controller 가 pod 생성 시 env 로 주입합니다 (
 | deployment LRU 축출 최소 idle 시간 (6.3) | `DURUPAGES_BUNDLE_MIN_IDLE` | `1h` |
 | 번들 디스크 상한 (초과 시 LRU 축출 시도) | `DURUPAGES_BUNDLE_CACHE_MAX_BYTES` | `2GiB` |
 | LRU sweep 주기 | `DURUPAGES_BUNDLE_SWEEP_INTERVAL` | `5m` |
-| page 별 메모리 상한 MiB (6.6) | `DURUPAGES_ISOLATE_HEAP_LIMIT_MB` (controller `--worker-isolate-heap-limit-mb`) | 0 (제한 없음) |
+| page 별 메모리 상한 MiB, 스레드별 적용 (6.6) | `DURUPAGES_ISOLATE_HEAP_LIMIT_MB` (controller `--worker-isolate-heap-limit-mb`) | 0 (제한 없음) |
+| 요청당 CPU 시간 상한, 0 = 없음 (6.6) | `DURUPAGES_REQUEST_CPU_LIMIT` (controller `--worker-request-cpu-limit`) | `30s` |
+| 요청을 처리하는 스레드 수 (6.6) | `DURUPAGES_WORKERD_THREADS` (controller `--worker-threads`) | 4 |
 | workerd 바이너리 경로 | `DURUPAGES_WORKERD_BIN` | `workerd` |
 | hub 주소 / controller 주소 / worker JWT | `DURUPAGES_HUB_ADDR` 등 | controller 가 자동 주입 |
 
@@ -1114,6 +1121,8 @@ durupages/
 │   ├── durupages-router/
 │   ├── durupages-worker-shim/    # worker 컨테이너 PID1 (tail worker JS · entry dispatcher 생성기 내장)
 │   └── durupages-hub/            # hub: 번들 배포 + 로깅 (기본 조립: S3 + stdout LogSink. DB 종속성 없음)
+├── native/
+│   └── durupages-workerd/        # 공식 workerd 에 더하는 패치와 빌드 스크립트 (6.6)
 ├── pkg/
 │   ├── controller/               # 라이브러리로 공개 (커스텀 controller 조립용)
 │   │   ├── dispatcher/           # slot / lease 관리, queue ↔ slot 연결 (tenant 단위, page 로드 인지 배정)
@@ -1211,7 +1220,7 @@ services:
 8. **special file 파싱은 업로드 시점** — `_redirects`/`_headers`/`_routes.json` 은 업로드 시 파싱·검증되어 manifest 에 구조화 저장됩니다. 런타임 파싱 비용 제거 + 배포 시 문법 오류를 조기 발견합니다.
 9. **workerd 의 다중 요청 처리를 최대 활용 (`maxConcurrencyPerPod` 기본 256 / `targetConcurrencyPerPod` 기본 32)** — hard cap 과 scale-up 목표를 분리해, burst 는 기존 pod 이 cold start 대기 없이 즉시 흡수하고 지속 수요는 pod 당 부하가 target 으로 수렴하도록 pod 를 늘립니다 (6.4). `MaxConcurrency` 는 "tenant 의 최대 pod 개수" 입니다. 요청별 CPU 계측은 isolate lock 직렬화 특성 덕분에 동시성과 무관하게 정확합니다 (6.6).
 10. **사용량·로그 경로를 control plane 에서 분리** — request 별 이벤트(로그 포함)는 트래픽에 비례해 커지므로 controller 를 경유하면 queue/scaling 처리가 영향을 받습니다. hub(수평 확장 가능)로 shim/router 가 직접 전송하고, controller 는 사용량·로그를 일절 다루지 않습니다. 로깅 비활성 시에는 동일 스키마의 JSON Lines 를 pod log 로만 남겨 zero-dependency 로 동작합니다.
-11. **공식 workerd 사용** — 처음에는 isolate 메모리 제한이 없어 workerd 를 직접 빌드했지만, 공식 릴리스가 이 기능을 제공하면서 그만두었습니다. 버전 갱신이 몇 시간의 V8 빌드 없이 `Dockerfile` 한 줄로 끝납니다. 요청별 CPU 계측·제한은 공식 릴리스에 없으므로 아직 지원하지 않습니다 (6.6).
+11. **workerd 는 최소한만 패치** — 처음에는 메모리 제한을 위해 workerd 를 패치했지만 공식 릴리스가 이 기능을 제공하면서 뺐습니다. 지금은 공식 릴리스에 없는 요청별 CPU 시간 측정과 제한만 더합니다. shim 은 두 바이너리를 같은 방법으로 실행하므로 개발과 e2e 에는 빌드가 필요 없는 공식 바이너리를 씁니다 (6.6).
 12. **memory 는 request 단위로 계측하지 않음** — V8 isolate 특성상 GC/힙 공유 때문에 요청별 메모리 귀속이 무의미에 가깝고, workerd 도 이를 제공하지 않습니다. 메모리는 isolate heap limit(6.6)과 pod resources limit 로 제한만 하며 과금 계측 대상에서 제외합니다.
 13. **scale 판단을 Scaler 인터페이스로 분리** — scale-up/down 정책(4.4)을 Queue/Storage/PageProvider 와 같은 급의 교체 지점으로 두어, 기본 알고리즘(6.4) 외에 예측 기반·시간대 기반 등 운영자 정책을 조립할 수 있습니다. 호출 시점(요청 시 scale-up, 주기 scale-down)과 `MaxConcurrency` clamp 는 controller 가 강제하므로 커스텀 구현이 안전 한도를 벗어날 수 없습니다.
 14. **admin API 는 선택 기능이며 별도 포트 + 인증 없음** — 배포 편의(클라이언트에 DB/S3 자격증명 불필요)를 위해 controller 에 붙이되, gRPC control plane 포트와 분리하고 기본 비활성으로 두었습니다 (14장). 인증을 내장하지 않는 대신 "사설망 전용" 을 계약으로 명시합니다 — 운영자가 앞단에 인증 프록시를 두거나 port-forward 로만 접근하는 것을 전제합니다. 기존 direct 모드(`duru deploy --pg-dsn --s3-*`)는 admin API 없이도 배포할 수 있도록 그대로 유지합니다.

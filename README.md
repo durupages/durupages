@@ -42,6 +42,7 @@ Client ──▶ durupages-router ──▶ durupages-controller ──▶ (k8s)
 | `durupages-router` | Public entrypoint: host routing, static serving (disk LRU cache), `_redirects`/`_headers`, dynamic proxy |
 | `durupages-hub` | Worker support: tenant-scoped bundle delivery (JWT-authorized), request usage/log ingest |
 | `durupages-worker-shim` | PID 1 of a worker Pod: lazy loading, workerd graceful swap, LRU eviction, metering |
+| `durupages-workerd` | workerd with per-request CPU time metering and limits — [native/durupages-workerd](native/durupages-workerd) |
 | `duru` | Deploy CLI: scan build output → upload → atomically switch the active deployment |
 
 ## Quick start
@@ -205,7 +206,7 @@ Every binary prints its build-stamped version with `--version`. Release builds c
 
 The core — static serving, SSR workers, multi-tenancy, lazy loading, zero-downtime deploys, autoscaling and usage metering — works and is covered by e2e tests. It is still early, with these known limits:
 
-- **Per-request CPU metering and limits are not implemented yet.** workerd reports no request CPU time, so `cpuTime` is recorded as 0. Per-page **memory limits** work (`worker.isolateHeapLimitMb` in the chart); they are off by default.
+- **`RequestTimeout` is not enforced yet.** CPU time per request is limited (30 seconds by default), but a request that only waits is not cut off. Per-page memory limits are off by default (`worker.isolateHeapLimitMb` in the chart).
 - **No KV / D1 / R2 / Durable Objects bindings** (out of scope for the initial version).
 - Preview deployments, branch aliases and other Cloudflare platform extras are out of scope.
 

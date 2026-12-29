@@ -113,6 +113,11 @@ type Options struct {
 	// IsolateHeapLimitMB, when positive, is propagated to worker pods as
 	// DURUPAGES_ISOLATE_HEAP_LIMIT_MB: the memory cap of each page.
 	IsolateHeapLimitMB int
+	// RequestCPULimit (a duration, "0" = none) and WorkerdThreads, when set, are
+	// propagated to worker pods as DURUPAGES_REQUEST_CPU_LIMIT and
+	// DURUPAGES_WORKERD_THREADS.
+	RequestCPULimit string
+	WorkerdThreads  string
 
 	// ScaleDownInterval is the scale-down / reconcile loop period (default 30s).
 	ScaleDownInterval time.Duration

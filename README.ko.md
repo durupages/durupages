@@ -42,6 +42,7 @@ Client ──▶ durupages-router ──▶ durupages-controller ──▶ (k8s)
 | `durupages-router` | 외부 진입점. 호스트 라우팅, 정적 서빙(디스크 LRU 캐시), `_redirects`/`_headers`, 동적 요청 프록시 |
 | `durupages-hub` | worker 지원. tenant 스코프 번들 배포(JWT 인가), 요청 사용량·로그 수집 |
 | `durupages-worker-shim` | worker Pod 의 PID 1. lazy load, workerd graceful swap, LRU 축출, 계측 |
+| `durupages-workerd` | 요청별 CPU 시간 측정과 제한을 더한 workerd — [native/durupages-workerd](native/durupages-workerd) |
 | `duru` | 배포 CLI. 빌드 산출물 스캔 → 업로드 → active deployment 원자적 전환 |
 
 ## 빠른 시작
@@ -205,7 +206,7 @@ make e2e-tls             # 동일 e2e 를 컴포넌트 간 TLS 로 실행
 
 핵심 기능(정적 서빙, SSR worker, 멀티테넌시, lazy load, 무중단 배포, 오토스케일링, 사용량 계측)은 동작하며 e2e 로 검증됩니다. 다만 아직 초기 단계이며 아래 제약이 있습니다.
 
-- **요청당 CPU 계측·제한 미구현** — workerd 가 요청 CPU 시간을 보고하지 않아 `cpuTime` 은 0 으로 기록됩니다. page 별 **메모리 제한**은 동작하며(chart 의 `worker.isolateHeapLimitMb`), 기본값은 제한 없음입니다.
+- **`RequestTimeout` 미적용** — 요청별 CPU 시간은 제한되지만(기본 30초), 기다리기만 하는 요청은 끊지 않습니다. page 별 메모리 제한은 기본으로 꺼져 있습니다(chart 의 `worker.isolateHeapLimitMb`).
 - **KV / D1 / R2 / Durable Objects 바인딩 미지원** (초기 버전 비목표).
 - Preview 배포, 브랜치 alias 등 Cloudflare 플랫폼 부가 기능은 범위 밖입니다.
 

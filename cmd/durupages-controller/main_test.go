@@ -267,3 +267,16 @@ func TestParseConfigIsolateHeapLimit(t *testing.T) {
 		}
 	}
 }
+
+func TestParseConfigWorkerCPU(t *testing.T) {
+	for arg, ok := range map[string]bool{
+		"--worker-request-cpu-limit=10s": true, "--worker-request-cpu-limit=0": true,
+		"--worker-request-cpu-limit=10": false, "--worker-request-cpu-limit=-1s": false,
+		"--worker-threads=1": true, "--worker-threads=256": true,
+		"--worker-threads=0": false, "--worker-threads=257": false, "--worker-threads=x": false,
+	} {
+		if _, err := parseConfig(requiredArgs(arg), noEnv); (err == nil) != ok {
+			t.Errorf("%s: err = %v, want ok = %v", arg, err, ok)
+		}
+	}
+}

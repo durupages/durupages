@@ -3,9 +3,10 @@
 
 name: Build worker image
 
-# Builds the `durupages-worker` image: the shim plus the official workerd release
-# pinned in the Dockerfile. Separate from the tag-driven Release workflow because
-# the image follows workerd's versions, so it is triggered manually.
+# Builds the `durupages-worker` image: the shim plus durupages-workerd, our build
+# of the workerd release pinned in the Dockerfile (native/durupages-workerd).
+# Separate from the tag-driven Release workflow because workerd takes hours to
+# compile and the image follows its versions, so it is triggered manually.
 #
 # The image is tagged  v${WORKERD_VERSION}-duru${revision}, for example
 # v1.20261225.1-duru1. Start again at revision 1 after a workerd update.
@@ -37,12 +38,13 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  image:
-    name: worker image
+  version:
+    name: compute version
     runs-on: ubuntu-latest
-    timeout-minutes: 30
-    env:
-      REGISTRY_IMAGE: ghcr.io/${{ github.repository_owner }}/durupages-worker
+    timeout-minutes: 5
+    outputs:
+      workerd: ${{ steps.version.outputs.workerd }}
+      version: ${{ steps.version.outputs.version }}
     steps:
       - uses: actions/checkout@v7
 
@@ -73,6 +75,87 @@ jobs:
           echo "workerd=$workerd" >> "$GITHUB_OUTPUT"
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
+  build:
+    name: build workerd (${{ matrix.arch }})
+    needs: version
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: blacksmith-4vcpu-ubuntu-2404
+          - arch: arm64
+            runner: blacksmith-4vcpu-ubuntu-2404-arm
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+                      /opt/hostedtoolcache/CodeQL /usr/local/share/boost || true
+          df -h /
+
+      - name: Install bazelisk
+        run: |
+          sudo curl -fsSL -o /usr/local/bin/bazelisk \
+            "https://github.com/bazelbuild/bazelisk/releases/download/v1.29.0/bazelisk-linux-${{ matrix.arch }}"
+          sudo chmod +x /usr/local/bin/bazelisk
+
+      - name: Restore Bazel disk cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/durupages-workerd
+          # The patch is part of the key: actions/cache never updates an entry.
+          key: workerd-${{ matrix.arch }}-${{ needs.version.outputs.workerd }}-${{ hashFiles('native/durupages-workerd/patches/*') }}
+          restore-keys: |
+            workerd-${{ matrix.arch }}-${{ needs.version.outputs.workerd }}-
+
+      - name: Build
+        env:
+          DURUPAGES_BUILD_JOBS: '4'
+          DURUPAGES_BUILD_MEM_MB: '12000'
+        run: ./native/durupages-workerd/build.sh
+
+      - name: Test
+        env:
+          DURUPAGES_WORKERD_NATIVE: '1'
+        run: |
+          DURUPAGES_WORKERD_BIN="$PWD/native/durupages-workerd/bin/workerd-${{ matrix.arch }}" \
+            go test -count=1 -v -run Integration ./pkg/runtime/workerdruntime
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: workerd-${{ matrix.arch }}
+          path: native/durupages-workerd/bin/workerd-${{ matrix.arch }}
+          if-no-files-found: error
+          retention-days: 14
+
+  image:
+    name: worker image
+    needs: [version, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      REGISTRY_IMAGE: ghcr.io/${{ github.repository_owner }}/durupages-worker
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: workerd-*
+          path: native/durupages-workerd/bin
+          merge-multiple: true
+
+      - name: Make the binaries executable
+        # Artifacts do not keep the mode.
+        run: chmod +x native/durupages-workerd/bin/*
+
       # The arm64 image runs `useradd` and the check below under emulation;
       # the shim is cross-compiled.
       - uses: docker/setup-qemu-action@v4
@@ -87,7 +170,8 @@ jobs:
         run: |
           set -euo pipefail
           for arch in amd64 arm64; do
-            docker buildx build --target worker --platform "linux/$arch" --load -t "worker:$arch" .
+            docker buildx build --target worker --build-arg WORKERD_SOURCE=workerd-native \
+              --platform "linux/$arch" --load -t "worker:$arch" .
             ./scripts/check-worker-image.sh "worker:$arch" "linux/$arch"
           done
 
@@ -105,20 +189,21 @@ jobs:
         with:
           context: .
           target: worker
+          build-args: WORKERD_SOURCE=workerd-native
           platforms: linux/amd64,linux/arm64
           push: true
-          tags: ${{ env.REGISTRY_IMAGE }}:${{ steps.version.outputs.version }}
+          tags: ${{ env.REGISTRY_IMAGE }}:${{ needs.version.outputs.version }}
           labels: |
             org.opencontainers.image.title=durupages-worker
-            org.opencontainers.image.description=DuruPages worker (shim + workerd ${{ steps.version.outputs.workerd }})
-            org.opencontainers.image.version=${{ steps.version.outputs.version }}
+            org.opencontainers.image.description=DuruPages worker (shim + workerd ${{ needs.version.outputs.workerd }})
+            org.opencontainers.image.version=${{ needs.version.outputs.version }}
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
 
       - name: Create and push tag
         if: ${{ inputs.push_image }}
         env:
-          TAG: worker-${{ steps.version.outputs.version }}
+          TAG: worker-${{ needs.version.outputs.version }}
         run: |
           set -euo pipefail
           git -c user.name='github-actions[bot]' \

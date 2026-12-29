@@ -161,6 +161,14 @@ spec:
             - name: DURUPAGES_ISOLATE_HEAP_LIMIT_MB
               value: {{ . | quote }}
             {{- end }}
+            {{- with .Values.worker.requestCpuLimit }}
+            - name: DURUPAGES_REQUEST_CPU_LIMIT
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .Values.worker.threads }}
+            - name: DURUPAGES_WORKERD_THREADS
+              value: {{ . | quote }}
+            {{- end }}
             {{- with .Values.worker.bundleMinIdle }}
             - name: DURUPAGES_BUNDLE_MIN_IDLE
               value: {{ . | quote }}

@@ -19,7 +19,8 @@ type RequestUsage struct {
 	WorkerPod    string        `json:"workerPod"`
 	Timestamp    time.Time     `json:"timestamp"`
 	WallTime     time.Duration `json:"wallTimeNs"`
-	// CPUTime is 0 for now: workerd does not report it in its traces.
+	// CPUTime is what the request spent in JavaScript. Only durupages-workerd
+	// measures it; the official binary reports 0.
 	CPUTime    time.Duration `json:"cpuTimeNs"`
 	Event      Event         `json:"event"`
 	Logs       []LogEntry    `json:"logs,omitempty"`
