@@ -139,7 +139,7 @@ func TestSharedPoolServesItsTenants(t *testing.T) {
 }
 
 func TestSharedPoolSharesFairly(t *testing.T) {
-	e := poolEnv(t, func(o *Options) { o.SharedPoolMaxRequestsPerTenant = 2 })
+	e := poolEnv(t, func(o *Options) { o.SharedPools[0].MaxRequestsPerTenant = 2 })
 	e.join(t, "t1", "p1")
 	first := e.mustAcquire(t, "a")
 	e.mustAcquire(t, "a")
@@ -287,7 +287,8 @@ func TestReservePrefersPodsOfThePageUntilTarget(t *testing.T) {
 	}
 	var got []string
 	for range 4 {
-		got = append(got, pl.tryReserve("acme", "blog").name)
+		p, _ := pl.tryReserve("acme", "blog", 0)
+		got = append(got, p.name)
 	}
 	// The page's pod up to 2, the tenant's up to 2, then the least loaded.
 	if want := []string{"page", "tenant", "empty", "empty"}; !slices.Equal(got, want) {

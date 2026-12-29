@@ -184,12 +184,13 @@ type Shim struct {
 	draining  bool
 	workerJWT string
 
+	heartbeatNow chan struct{} // see beatNow
+
 	// For pods of a shared pool; see leave.
-	registered   atomic.Bool
-	leaving      atomic.Bool
-	heartbeatNow chan struct{}
-	leaveSeen    chan struct{} // closed when the controller knows
-	leaveOnce    sync.Once
+	registered atomic.Bool
+	leaving    atomic.Bool
+	leaveSeen  chan struct{} // closed when the controller knows
+	leaveOnce  sync.Once
 
 	cancel     context.CancelFunc
 	terminated atomic.Bool
@@ -341,6 +342,8 @@ func (s *Shim) Run(ctx context.Context) error {
 	go func() { defer wg.Done(); s.runSweep(ctx) }()
 	wg.Add(1)
 	go func() { defer wg.Done(); s.runIdleStop(ctx) }()
+	wg.Add(1)
+	go func() { defer wg.Done(); s.runLoadWatch(ctx) }()
 	wg.Add(1)
 	go func() { defer wg.Done(); s.cor.janitor(ctx) }()
 	wg.Add(1)

@@ -180,8 +180,6 @@ spec:
             {{- if .Values.sharedPools }}
             - name: DURUPAGES_SHARED_POOLS
               value: {{ include "durupages.sharedPools.flag" . | quote }}
-            - name: DURUPAGES_SHARED_POOL_MAX_REQUESTS_PER_TENANT
-              value: {{ .Values.controller.sharedPoolMaxRequestsPerTenant | quote }}
             {{- end }}
             - name: DURUPAGES_PG_DSN
               valueFrom:

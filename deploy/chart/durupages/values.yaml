@@ -325,6 +325,9 @@ sharedPoolDefaults:
   maxTenantsPerPod: 20
   # -- How long the process of a tenant without requests is kept.
   tenantIdle: 10m
+  # -- Requests one tenant may have running and waiting in the pool (0 = no limit).
+  #    Further ones are answered with 429. `maxRequests` of a tenant overrides it.
+  maxRequestsPerTenant: 0
   # -- Threads per tenant. Tenants do not hold each other up either way, only
   #    pages of the same tenant do.
   threads: 1
@@ -456,12 +459,11 @@ controller:
   defaultQueueTimeout: 30s
   maxQueueTimeout: 120s
   defaultRequestTimeout: 60s
+  # -- Pods a tenant may use at a time, its own or of a shared pool. Keep it below
+  #    maxReplicas of a pool, or one tenant can fill all of them.
   defaultMaxConcurrency: 5
   maxConcurrencyPerPod: 256
   targetConcurrencyPerPod: 32
-  # -- Requests one tenant may have running and waiting in a shared pool. Further
-  #    ones are answered with 429.
-  sharedPoolMaxRequestsPerTenant: 64
   defaultIdleTTL: 60s
   # -- Extra container args / env, appended last so they override the generated
   #    ones. An escape hatch for settings this chart does not model yet.

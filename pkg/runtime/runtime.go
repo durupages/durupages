@@ -73,6 +73,14 @@ type Instance interface {
 	Close() error
 }
 
+// Prober is an optional Instance extension. Probe returns once the instance has
+// answered a request of its own that takes next to no work. How long that takes is
+// how long the next request would wait for its turn. Without it the shim never
+// reports a tenant as busy.
+type Prober interface {
+	Probe(ctx context.Context) error
+}
+
 // RequestTrace is a per-request trace emitted by the runtime (workerd: via
 // the tail stream). The shim correlates it with the in-flight request by
 // RequestID and merges it into the RequestUsage event.

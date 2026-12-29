@@ -125,9 +125,6 @@ type Options struct {
 	// PodAuth, which is required with them, identifies the pods that join.
 	SharedPools []SharedPool
 	PodAuth     PodAuthenticator
-	// SharedPoolMaxRequestsPerTenant is how many requests one tenant may have
-	// running and waiting in a shared pool (default 64). Further ones get 429.
-	SharedPoolMaxRequestsPerTenant int
 
 	// ScaleDownInterval is the scale-down / reconcile loop period (default 30s).
 	ScaleDownInterval time.Duration
@@ -237,12 +234,14 @@ func New(opts Options) (*Controller, error) {
 	setDurDefault(&opts.WorkerJWTTTL, time.Hour)
 	setDurDefault(&opts.LeaseGrace, 10*time.Second)
 	setDurDefault(&opts.DrainGrace, d.RequestTimeout)
-	setIntDefault(&opts.SharedPoolMaxRequestsPerTenant, 64)
 
 	shared := make(map[string]SharedPool, len(opts.SharedPools))
 	for _, sp := range opts.SharedPools {
 		if sp.Name == "" || sp.ServiceAccount == "" {
 			return nil, errors.New("controller: a shared pool needs a name and a service account")
+		}
+		if sp.MaxRequestsPerTenant < 0 {
+			return nil, fmt.Errorf("controller: shared pool %q: negative MaxRequestsPerTenant", sp.Name)
 		}
 		if _, dup := shared[sp.Name]; dup {
 			return nil, fmt.Errorf("controller: shared pool %q is defined twice", sp.Name)

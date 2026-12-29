@@ -261,8 +261,9 @@ trafficDistribution: {{ . | quote }}
 {{- define "durupages.sharedPools.flag" -}}
 {{- $root := . -}}
 {{- $items := list -}}
-{{- range $name, $_ := .Values.sharedPools -}}
-{{- $items = append $items (printf "%s=%s" $name (include "durupages.sharedPool.name" (dict "root" $root "pool" $name))) -}}
+{{- range $name, $values := .Values.sharedPools -}}
+{{- $pool := mergeOverwrite (deepCopy $root.Values.sharedPoolDefaults) (default dict $values) -}}
+{{- $items = append $items (printf "%s=%s:%d" $name (include "durupages.sharedPool.name" (dict "root" $root "pool" $name)) (int $pool.maxRequestsPerTenant)) -}}
 {{- end -}}
 {{- join "," $items -}}
 {{- end -}}

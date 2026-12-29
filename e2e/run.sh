@@ -246,17 +246,46 @@ for t in shared-a shared-b; do
   if [[ "${CODE}" == "200" ]]; then c_pass "${t} answers from the pool (${TIME}s, first request)"; else
     c_fail "${t} -> got ${CODE}, body: $(head -c200 "${BODY}")"; dump_diagnostics; fi
 done
+# How many processes of tenants the pool runs.
+pool_running() {
+  local p n sum=0
+  for p in $(k3s_kubectl get pods -n "${WORKER_NS}" -l "${POOL_LABEL}" -o jsonpath='{.items[*].metadata.name}'); do
+    n="$(k3s_kubectl get --raw "/api/v1/namespaces/${WORKER_NS}/pods/${p}:9090/proxy/metrics" | sed -n 's/^durupages_worker_tenants_running //p')"
+    sum=$((sum + n))
+  done
+  echo "${sum}"
+}
 own_pods="$(k3s_kubectl get pods -n "${WORKER_NS}" -l 'durupages.io/tenant-id in (shared-a,shared-b)' -o name)"
-running=0
-for p in $(k3s_kubectl get pods -n "${WORKER_NS}" -l "${POOL_LABEL}" -o jsonpath='{.items[*].metadata.name}'); do
-  n="$(k3s_kubectl get --raw "/api/v1/namespaces/${WORKER_NS}/pods/${p}:9090/proxy/metrics" | sed -n 's/^durupages_worker_tenants_running //p')"
-  running=$((running + n))
-done
+running="$(pool_running)"
 if [[ -z "${own_pods}" && "${running}" == "2" ]]; then
   c_pass "no pods of their own; one process per tenant in the pool"
 else
   c_fail "own pods: '${own_pods}', processes in the pool: ${running}, want none and 2"
 fi
+
+# Requests that only wait stay on one pod, however many. Ones that compute hold each
+# other up there, and the tenant gets a second pod.
+load() { # path requests-at-a-time seconds: prints the statuses
+  local end=$((SECONDS + $3)) i
+  for ((i = 0; i < $2; i++)); do
+    (while ((SECONDS < end)); do
+      curl -s --max-time 60 -o /dev/null -w '%{http_code}\n' -H "Host: shared-a.${PAGES_DOMAIN}" "${ROUTER_URL}$1"
+    done) &
+  done
+  wait
+}
+for step in "/api/wait 12 2" "/api/burn 4 3"; do
+  read -r path at_once want <<< "${step}"
+  statuses="$(load "${path}" "${at_once}" 6)"
+  running="$(pool_running)"
+  failed="$(grep -vc '^200$' <<< "${statuses}")"
+  if [[ "${running}" == "${want}" && "${failed}" == "0" ]]; then
+    c_pass "${path}, ${at_once} at a time: $(wc -l <<< "${statuses}") requests, tenant on $((running - 1)) pod(s)"
+  else
+    c_fail "${path}: ${running} processes in the pool, want ${want}; ${failed} requests failed"
+    dump_diagnostics
+  fi
+done
 
 # Replace every pod while requests keep coming.
 statuses="$(mktemp)"

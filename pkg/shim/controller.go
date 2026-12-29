@@ -180,10 +180,22 @@ func (s *Shim) heartbeatSession(ctx context.Context, client api.WorkerServiceCli
 	}
 }
 
+// beatNow sends the next heartbeat without waiting for its turn.
+func (s *Shim) beatNow() {
+	select {
+	case s.heartbeatNow <- struct{}{}:
+	default: // one is due already
+	}
+}
+
 // heartbeatRequest snapshots the current pod state for a heartbeat.
 func (s *Shim) heartbeatRequest() *api.HeartbeatRequest {
 	var loaded []*api.LoadedPage
+	var busy []string
 	inFlight, _ := s.eachTenant(func(t *tenant, pages map[string]string) {
+		if t.busy.Load() {
+			busy = append(busy, t.id)
+		}
 		for pageID, depID := range pages {
 			page := &api.LoadedPage{PageId: pageID, DeploymentId: depID}
 			if s.opts.Pool != "" {
@@ -197,6 +209,7 @@ func (s *Shim) heartbeatRequest() *api.HeartbeatRequest {
 		State:       s.state(inFlight),
 		InFlight:    inFlight,
 		LoadedPages: loaded,
+		BusyTenants: busy,
 	}
 }
 

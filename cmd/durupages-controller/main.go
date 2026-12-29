@@ -126,7 +126,6 @@ type config struct {
 	cpuLimit       string
 	threads        string
 	sharedPools    []controller.SharedPool
-	poolTenantMax  int
 
 	// Admin API (optional, separate port, unauthenticated).
 	adminEnabled   bool
@@ -237,8 +236,7 @@ func parseConfig(args []string, env getenv) (config, error) {
 		heapLimitMB    = fs.Int64("worker-isolate-heap-limit-mb", envOrInt64(env, "DURUPAGES_ISOLATE_HEAP_LIMIT_MB", 0), "memory cap of each page in a worker pod, in MiB (propagated; 0 = none)")
 		cpuLimit       = fs.String("worker-request-cpu-limit", envOr(env, "DURUPAGES_REQUEST_CPU_LIMIT", ""), "CPU time a request may use, e.g. 10s (propagated; empty = worker default of 30s, 0 = none)")
 		threads        = fs.String("worker-threads", envOr(env, "DURUPAGES_WORKERD_THREADS", ""), "threads that serve requests in a worker pod (propagated; empty = worker default of 4)")
-		sharedPools    = fs.String("shared-pools", envOr(env, "DURUPAGES_SHARED_POOLS", ""), "worker pools tenants can share, as name=serviceAccount[,...]; their pods are not created by the controller")
-		poolTenantMax  = fs.Int64("shared-pool-max-requests-per-tenant", envOrInt64(env, "DURUPAGES_SHARED_POOL_MAX_REQUESTS_PER_TENANT", 64), "requests one tenant may have running and waiting in a shared pool")
+		sharedPools    = fs.String("shared-pools", envOr(env, "DURUPAGES_SHARED_POOLS", ""), "worker pools tenants can share, as name=serviceAccount[:maxRequestsPerTenant][,...]; their pods are not created by the controller")
 
 		adminEnabled   = fs.Bool("admin-enabled", envOr(env, "DURUPAGES_ADMIN_ENABLED", "false") == "true", "enable the unauthenticated admin API on --admin-listen")
 		adminListen    = fs.String("admin-listen", envOr(env, "DURUPAGES_ADMIN_LISTEN", ":9450"), "admin API listen address (separate port)")
@@ -323,7 +321,7 @@ func parseConfig(args []string, env getenv) (config, error) {
 			IdleTTL: *defIdleTTL,
 		},
 		bundleMinIdle: *bundleMinIdle, bundleCacheMax: *bundleCacheMax, heapLimitMB: *heapLimitMB,
-		cpuLimit: *cpuLimit, threads: *threads, poolTenantMax: int(*poolTenantMax),
+		cpuLimit: *cpuLimit, threads: *threads,
 		adminEnabled: *adminEnabled, adminListen: *adminListen, adminMaxUpload: *adminMaxUpload,
 		adminTempDir: *adminTempDir,
 		s3: s3.Options{Endpoint: *s3Endpoint, Region: *s3Region, Bucket: *s3Bucket,
@@ -336,9 +334,6 @@ func parseConfig(args []string, env getenv) (config, error) {
 	}
 	if cfg.heapLimitMB < 0 || cfg.heapLimitMB > workerdruntime.MaxHeapLimitMB {
 		return config{}, fmt.Errorf("--worker-isolate-heap-limit-mb must be between 0 and %d", workerdruntime.MaxHeapLimitMB)
-	}
-	if cfg.poolTenantMax < 1 {
-		return config{}, fmt.Errorf("--shared-pool-max-requests-per-tenant must be positive")
 	}
 	var err error
 	if cfg.sharedPools, err = parseSharedPools(*sharedPools); err != nil {
@@ -357,7 +352,7 @@ func parseConfig(args []string, env getenv) (config, error) {
 	return cfg, nil
 }
 
-// parseSharedPools parses "name=serviceAccount[,...]".
+// parseSharedPools parses "name=serviceAccount[:maxRequestsPerTenant][,...]".
 func parseSharedPools(s string) ([]controller.SharedPool, error) {
 	var out []controller.SharedPool
 	for _, item := range strings.Split(s, ",") {
@@ -368,7 +363,20 @@ func parseSharedPools(s string) ([]controller.SharedPool, error) {
 		if name == "" || sa == "" {
 			return nil, fmt.Errorf("--shared-pools: %q is not name=serviceAccount", item)
 		}
-		out = append(out, controller.SharedPool{Name: name, ServiceAccount: sa})
+		pool := controller.SharedPool{Name: name}
+		var limit string
+		var limited bool
+		if pool.ServiceAccount, limit, limited = strings.Cut(sa, ":"); limited {
+			n, err := strconv.Atoi(limit)
+			if err != nil || n < 0 {
+				return nil, fmt.Errorf("--shared-pools: %q: the limit of requests per tenant is not a number", item)
+			}
+			pool.MaxRequestsPerTenant = n
+		}
+		if pool.ServiceAccount == "" {
+			return nil, fmt.Errorf("--shared-pools: %q is not name=serviceAccount", item)
+		}
+		out = append(out, pool)
 	}
 	return out, nil
 }
@@ -497,8 +505,6 @@ func run(cfg config) error {
 		WorkerdThreads:       cfg.threads,
 		SharedPools:          cfg.sharedPools,
 		PodAuth:              pods,
-
-		SharedPoolMaxRequestsPerTenant: cfg.poolTenantMax,
 	})
 	if err != nil {
 		return fmt.Errorf("controller: %w", err)

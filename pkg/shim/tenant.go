@@ -42,6 +42,9 @@ type tenant struct {
 	loading   map[string]*loadCall
 
 	redactor atomic.Pointer[redactor]
+
+	busy atomic.Bool // see runLoadWatch
+	wait loadWatch   // used by runLoadWatch only
 }
 
 func (s *Shim) newTenant(id, dir string) *tenant {

@@ -155,6 +155,9 @@ message HeartbeatRequest {
   string state = 1;
   int64 in_flight = 2;
   repeated LoadedPage loaded_pages = 3;
+  // busy_tenants are those whose requests wait for the CPU behind each other.
+  // The controller gives further ones to other pods, as far as it can.
+  repeated string busy_tenants = 4;
 }
 
 message HeartbeatResponse {

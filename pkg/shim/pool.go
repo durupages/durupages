@@ -69,10 +69,7 @@ func (s *Shim) leave() {
 	s.log().Info(logMsgLeaving, slog.String("pool", s.opts.Pool))
 	deadline := time.After(s.opts.DrainTimeout)
 	s.leaving.Store(true)
-	select {
-	case s.heartbeatNow <- struct{}{}:
-	default:
-	}
+	s.beatNow()
 
 	select {
 	case <-s.leaveSeen:
@@ -99,7 +96,12 @@ func (s *Shim) leave() {
 
 // handleMetrics reports what an autoscaler can act on, in Prometheus' text format.
 func (s *Shim) handleMetrics(w http.ResponseWriter, _ *http.Request) {
-	inFlight, running := s.eachTenant(nil)
+	busy := 0
+	inFlight, running := s.eachTenant(func(t *tenant, _ map[string]string) {
+		if t.busy.Load() {
+			busy++
+		}
+	})
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4")
 	fmt.Fprintf(w, `# HELP durupages_worker_requests_in_flight Requests the pod is serving.
 # TYPE durupages_worker_requests_in_flight gauge
@@ -107,5 +109,8 @@ durupages_worker_requests_in_flight %d
 # HELP durupages_worker_tenants_running Tenants with a running instance.
 # TYPE durupages_worker_tenants_running gauge
 durupages_worker_tenants_running %d
-`, inFlight, running)
+# HELP durupages_worker_tenants_busy Tenants whose requests wait for the CPU behind each other.
+# TYPE durupages_worker_tenants_busy gauge
+durupages_worker_tenants_busy %d
+`, inFlight, running, busy)
 }

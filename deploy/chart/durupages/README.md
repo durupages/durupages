@@ -291,9 +291,12 @@ sharedPools:
 Put a tenant into a pool with `duru --tenant acme tenant set --pool free`.
 
 - The HPA scales on CPU, which needs metrics-server. `sharedPoolDefaults.metrics` takes
-  further metrics; the pods serve `durupages_worker_requests_in_flight` and
-  `durupages_worker_tenants_running` on `:9090/metrics`, and an adapter has to provide
-  them to the HPA.
+  further metrics; the pods serve `durupages_worker_requests_in_flight`,
+  `durupages_worker_tenants_running` and `durupages_worker_tenants_busy` on
+  `:9090/metrics`, and an adapter has to provide them to the HPA.
+- A tenant stays on one pod until its requests wait for the CPU there, and then uses
+  more, up to `maxConcurrency` (default `controller.defaultMaxConcurrency`). Keep that
+  below the pool's `maxReplicas`, or one tenant can fill all pods.
 - `resources.limits.memory` has to cover `maxTenantsPerPod` processes: about 30 MB each,
   plus up to `isolateHeapLimitMb` for every page in use.
 - With `tls.enabled`, the pods read the CA from `caConfigMap` in the worker namespace.
@@ -385,7 +388,7 @@ policy with `networkPolicy.enabled=false` where the CNI has no enforcement.
 | `worker.bundleCacheMaxBytes` | `""` | `DURUPAGES_BUNDLE_CACHE_MAX_BYTES` propagated to workers |
 | `sharedPools` | `{}` | Worker pools that tenants share, by name; see [Shared worker pools](#shared-worker-pools) |
 | `sharedPoolDefaults.*` | see values | Settings of every pool, overridden by its entry |
-| `controller.sharedPoolMaxRequestsPerTenant` | `64` | Requests one tenant may have running and waiting in a shared pool |
+| `sharedPoolDefaults.maxRequestsPerTenant` | `0` | Requests one tenant may have running and waiting in a shared pool; 0 = no limit |
 | `worker.podOverrides` | `{}` | Cluster-wide scheduling/metadata for **every** worker pod — see [Worker pod overrides](#worker-pod-overrides) |
 | `networkPolicy.enabled` | `true` | Toggle the worker NetworkPolicy |
 | `networkPolicy.clusterCIDRs` | RFC1918 blocks | CIDRs excluded from worker external egress |
@@ -393,7 +396,7 @@ policy with `networkPolicy.enabled=false` where the CNI has no enforcement.
 | `controller.defaultQueueTimeout` | `30s` | `--default-queue-timeout` |
 | `controller.maxQueueTimeout` | `120s` | `--max-queue-timeout` |
 | `controller.defaultRequestTimeout` | `60s` | `--default-request-timeout` |
-| `controller.defaultMaxConcurrency` | `5` | `--default-max-concurrency` |
+| `controller.defaultMaxConcurrency` | `5` | Pods a tenant may use at a time, its own or of a shared pool (`--default-max-concurrency`) |
 | `controller.maxConcurrencyPerPod` | `256` | `--max-concurrency-per-pod` |
 | `controller.targetConcurrencyPerPod` | `32` | `--target-concurrency-per-pod` |
 | `controller.defaultIdleTTL` | `60s` | `--default-idle-ttl` |

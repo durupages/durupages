@@ -31,6 +31,10 @@ type SharedPool struct {
 	// ServiceAccount is what the pool's pods run as, and how they are told from
 	// others when they join.
 	ServiceAccount string
+	// MaxRequestsPerTenant is how many requests one tenant may have running and
+	// waiting in the pool (0 = no limit). Further ones get 429 at once.
+	// TenantConfig.MaxRequests overrides it.
+	MaxRequestsPerTenant int
 }
 
 // PodAuthenticator tells which pod a service account token belongs to.
@@ -158,17 +162,25 @@ type share struct {
 	leases  int
 }
 
-// enter counts a request in, unless its tenant already uses its share. A tenant
-// with more traffic than that gets an answer at once, instead of filling the pods
-// and the queue that others wait in too.
-func (pl *pool) enter(tenantID string) bool {
+// maxRequests is the limit of a tenant's requests in a shared pool, 0 for none.
+func (pl *pool) maxRequests(t *provider.Tenant) int {
+	if t != nil && t.Config.MaxRequests > 0 {
+		return t.Config.MaxRequests
+	}
+	return pl.c.shared[pl.sharedName()].MaxRequestsPerTenant
+}
+
+// enter counts a request in, unless its tenant already uses its share (0 = no
+// limit). A tenant with more traffic than that gets an answer at once, instead of
+// filling the pods and the queue that others wait in too.
+func (pl *pool) enter(tenantID string, limit int) bool {
 	if !pl.shared {
 		return true
 	}
 	pl.mu.Lock()
 	defer pl.mu.Unlock()
 	sh := pl.shares[tenantID]
-	if sh.waiting+sh.leases >= pl.c.opts.SharedPoolMaxRequestsPerTenant {
+	if limit > 0 && sh.waiting+sh.leases >= limit {
 		return false
 	}
 	sh.waiting++

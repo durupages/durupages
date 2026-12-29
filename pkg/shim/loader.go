@@ -228,6 +228,7 @@ func (t *tenant) swap(ctx context.Context, mutate func(cur map[string]string) ma
 	t.active = desired
 	t.lastUsed = s.now()
 	t.mu.Unlock()
+	s.beatNow() // so that further requests for the page come here
 
 	if old != nil {
 		go func() {

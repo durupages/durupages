@@ -47,6 +47,7 @@ const (
 	logMsgLeaving        = "shim: leaving the pool"
 	logMsgLeftEarly      = "shim: leaving the pool without a clean drain"
 	logMsgTenantStopped  = "shim: idle tenant stopped"
+	logMsgTenantBusy     = "shim: requests waiting for the CPU"
 	logMsgTooManyTenants = "shim: more tenants running than allowed, all of them busy"
 )
 

@@ -221,3 +221,52 @@ func TestIntegrationThreads(t *testing.T) {
 		t.Error(burnErr)
 	}
 }
+
+// A probe waits while a page computes, and does not while pages wait themselves.
+func TestIntegrationProbe(t *testing.T) {
+	bin := os.Getenv("DURUPAGES_WORKERD_BIN")
+	if bin == "" {
+		t.Skip("DURUPAGES_WORKERD_BIN not set")
+	}
+	dir := writeBundle(t, t.TempDir(), map[string]string{"worker/index.js": strings.Replace(cpuPage, "burn(50)", "burn(1000)", 1)})
+	inst, err := New(Options{WorkerdBin: bin, WorkDir: t.TempDir(), Stderr: io.Discard}).Launch(t.Context(), runtime.InstanceSpec{
+		AssetsEndpoint: "127.0.0.1:8081", TailEndpoint: "127.0.0.1:8082",
+		Pages: []runtime.PageWorker{{PageID: "p", BundleDir: dir}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer inst.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	defer cancel()
+	if err := inst.WaitReady(ctx); err != nil {
+		t.Fatal(err)
+	}
+	during := func(path string, requests int) time.Duration {
+		var wg sync.WaitGroup
+		for range requests {
+			wg.Go(func() {
+				req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+inst.Endpoint()+path, nil)
+				req.Header.Set("X-DuruPages-Page", "p")
+				resp, err := http.DefaultClient.Do(req)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				resp.Body.Close()
+			})
+		}
+		defer wg.Wait()
+		time.Sleep(100 * time.Millisecond)
+		start := time.Now()
+		if err := inst.(runtime.Prober).Probe(ctx); err != nil {
+			t.Error(err)
+		}
+		return time.Since(start)
+	}
+	during("/", 1) // the first request also starts the page
+	wait, burn := during("/wait", 50), during("/burn", 1)
+	if wait > 100*time.Millisecond || burn < 200*time.Millisecond {
+		t.Errorf("a probe took %v next to waiting requests and %v next to a computing one", wait, burn)
+	}
+}

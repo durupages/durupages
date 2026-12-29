@@ -38,6 +38,7 @@ func (d *duration) UnmarshalJSON(b []byte) error {
 // tenantConfigDTO is the JSONB representation of provider.TenantConfig.
 type tenantConfigDTO struct {
 	Pool           string            `json:"pool,omitempty"`
+	MaxRequests    int               `json:"maxRequests,omitempty"`
 	MaxConcurrency int               `json:"maxConcurrency,omitempty"`
 	IdleTTL        duration          `json:"idleTTL,omitempty"`
 	WorkerCPULimit string            `json:"workerCPULimit,omitempty"`
@@ -65,6 +66,7 @@ type pageConfigDTO struct {
 func encodeTenantConfig(c provider.TenantConfig) ([]byte, error) {
 	return json.Marshal(tenantConfigDTO{
 		Pool:           c.Pool,
+		MaxRequests:    c.MaxRequests,
 		MaxConcurrency: c.MaxConcurrency,
 		IdleTTL:        duration(c.IdleTTL),
 		WorkerCPULimit: c.WorkerCPULimit,
@@ -84,6 +86,7 @@ func decodeTenantConfig(b []byte) (provider.TenantConfig, error) {
 	}
 	return provider.TenantConfig{
 		Pool:           dto.Pool,
+		MaxRequests:    dto.MaxRequests,
 		MaxConcurrency: dto.MaxConcurrency,
 		IdleTTL:        time.Duration(dto.IdleTTL),
 		WorkerCPULimit: dto.WorkerCPULimit,

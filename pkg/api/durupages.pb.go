@@ -992,9 +992,12 @@ func (x *LoadedPage) GetTenantId() string {
 type HeartbeatRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// state: "ready" | "serving" | "idle" | "draining".
-	State         string        `protobuf:"bytes,1,opt,name=state,proto3" json:"state,omitempty"`
-	InFlight      int64         `protobuf:"varint,2,opt,name=in_flight,json=inFlight,proto3" json:"in_flight,omitempty"`
-	LoadedPages   []*LoadedPage `protobuf:"bytes,3,rep,name=loaded_pages,json=loadedPages,proto3" json:"loaded_pages,omitempty"`
+	State       string        `protobuf:"bytes,1,opt,name=state,proto3" json:"state,omitempty"`
+	InFlight    int64         `protobuf:"varint,2,opt,name=in_flight,json=inFlight,proto3" json:"in_flight,omitempty"`
+	LoadedPages []*LoadedPage `protobuf:"bytes,3,rep,name=loaded_pages,json=loadedPages,proto3" json:"loaded_pages,omitempty"`
+	// busy_tenants are those whose requests wait for the CPU behind each other.
+	// The controller gives further ones to other pods, as far as it can.
+	BusyTenants   []string `protobuf:"bytes,4,rep,name=busy_tenants,json=busyTenants,proto3" json:"busy_tenants,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1046,6 +1049,13 @@ func (x *HeartbeatRequest) GetInFlight() int64 {
 func (x *HeartbeatRequest) GetLoadedPages() []*LoadedPage {
 	if x != nil {
 		return x.LoadedPages
+	}
+	return nil
+}
+
+func (x *HeartbeatRequest) GetBusyTenants() []string {
+	if x != nil {
+		return x.BusyTenants
 	}
 	return nil
 }
@@ -1367,11 +1377,12 @@ const file_pkg_api_durupages_proto_rawDesc = "" +
 	"LoadedPage\x12\x17\n" +
 	"\apage_id\x18\x01 \x01(\tR\x06pageId\x12#\n" +
 	"\rdeployment_id\x18\x02 \x01(\tR\fdeploymentId\x12\x1b\n" +
-	"\ttenant_id\x18\x03 \x01(\tR\btenantId\"\x82\x01\n" +
+	"\ttenant_id\x18\x03 \x01(\tR\btenantId\"\xa5\x01\n" +
 	"\x10HeartbeatRequest\x12\x14\n" +
 	"\x05state\x18\x01 \x01(\tR\x05state\x12\x1b\n" +
 	"\tin_flight\x18\x02 \x01(\x03R\binFlight\x12;\n" +
-	"\floaded_pages\x18\x03 \x03(\v2\x18.durupages.v1.LoadedPageR\vloadedPages\"J\n" +
+	"\floaded_pages\x18\x03 \x03(\v2\x18.durupages.v1.LoadedPageR\vloadedPages\x12!\n" +
+	"\fbusy_tenants\x18\x04 \x03(\tR\vbusyTenants\"J\n" +
 	"\x11HeartbeatResponse\x12\x14\n" +
 	"\x05drain\x18\x01 \x01(\bR\x05drain\x12\x1f\n" +
 	"\vrenewed_jwt\x18\x02 \x01(\tR\n" +

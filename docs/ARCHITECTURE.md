@@ -97,11 +97,12 @@ type Tenant struct {
 }
 
 type TenantConfig struct {
-    // 이 tenant 를 처리할 공유 pool (6.7). 비우면 tenant 전용 pod 를 쓰고, 아래 설정은 그때만 적용됩니다.
+    // 이 tenant 를 처리할 공유 pool (6.7). 비우면 tenant 전용 pod 를 씁니다. IdleTTL 부터의 설정은 전용 pod 에만 적용됩니다.
     Pool             string
+    MaxRequests      int            // 공유 pool 에서 동시에 처리·대기할 수 있는 요청 수 (0 이면 pool 설정)
 
     // worker pod 스케일링 (pod 는 tenant 단위이므로 여기서 관리)
-    MaxConcurrency   int            // 최대 worker pod 개수 (0 이면 controller 기본값)
+    MaxConcurrency   int            // 동시에 쓸 수 있는 최대 worker pod 개수. 전용, 공유 모두 (0 이면 controller 기본값)
     IdleTTL          time.Duration  // 유휴 worker pod 유지 시간
     WorkerCPULimit   string         // pod resource limit. 예: "1"
     WorkerMemLimit   string         // 예: "512Mi"
@@ -441,7 +442,7 @@ type TenantScaleState struct {
     Tenant       *provider.Tenant
     InFlight     int          // tenant 전체 in-flight
     QueueDepth   int          // Queue.Depth()
-    ReadyPods    []PodState   // pod 별 {ref, inFlight, idleSince, loadedPages}
+    ReadyPods    []PodState   // pod 별 {ref, inFlight, idleSince, loadedPages, busy}
     CreatingPods []PodRef     // Pending/Bootstrapping
     Defaults     ScaleDefaults // targetConcurrencyPerPod, maxConcurrencyPerPod, MaxConcurrency 등
 }
@@ -793,6 +794,7 @@ workerd 는 단일 프로세스로 다수 요청을 동시 처리할 수 있으�
     desired   = clamp(ceil(demand / targetConcurrencyPerPod),
                       1, tenant.MaxConcurrency || defaultMaxConcurrency)
     effective = readyPods + creatingPods        # 생성 중(Pending/Bootstrapping) 포함
+    if 모든 Ready pod 이 busy  → desired = max(desired, readyPods + 1)   # 상한은 같음
     if desired > effective → 부족분 즉시 병렬 생성
 ```
 
@@ -815,8 +817,18 @@ workerd 는 단일 프로세스로 다수 요청을 동시 처리할 수 있으�
 - queueDepth 는 `Queue.Depth()` 로 조회하므로 커스텀 queue 구현에서도 동일하게 동작합니다.
 - pod 묶음과 그 대기열을 **pool** 이라고 부릅니다(`pkg/controller` 의 `pool`). 전용 pool 의 ID(= queue 의 키)는 tenant ID 이고,
   공유 pool(6.7)은 `pool:<이름>` 입니다. lease 의 tenant 는 pool 이 아니라 page 에서 가져옵니다.
-- 이미 page 를 로드한 pod 를 우선하되, 그 pod 가 `targetConcurrencyPerPod` 에 이르면 우선하지 않습니다. 그러지 않으면 바쁜 page 가
-  한 pod 에 머물러 새로 늘린 pod 가 쓰이지 않습니다.
+- 이미 page 를 로드한 pod 를 우선하되, 그 pod 가 `targetConcurrencyPerPod` 에 이르거나 **busy** 이면 우선하지 않습니다. 그러지 않으면
+  바쁜 page 가 한 pod 에 머물러 새로 늘린 pod 가 쓰이지 않습니다.
+- 조건이 같으면 tenant 마다 정해진 pod 를 고릅니다. 요청이 적은 tenant 는 한 pod 에 모이고, 나머지 pod 의 프로세스는 유휴로 내려갑니다.
+
+**busy: 요청이 CPU 때문에 서로 막히는 상태.** DB 응답 등을 기다리는 요청은 한 pod 가 많이 처리할 수 있지만, 계산하는 요청은 스레드마다
+하나씩만 처리합니다. 동시 요청 수로는 둘을 구분할 수 없으므로 shim 이 대기 시간을 직접 잽니다.
+
+- tenant 의 요청이 2개 이상 처리 중이면 200ms 마다 그 workerd 에 page 를 거치지 않는 가벼운 요청(`runtime.Prober`)을 보냅니다.
+  응답까지 걸린 시간이 곧 다음 요청이 기다릴 시간입니다. pod 의 CPU 한도에 걸려 느려진 것도 함께 드러납니다.
+- 최근 5번 중 3번이 50ms 이상이면 busy 로 보고, heartbeat 을 바로 보냅니다. controller 는 그 tenant 의 새 요청을 다른 pod 로 보내고,
+  전용 pod 라면 하나를 더 만듭니다. 이미 배정한 요청은 옮기지 않습니다.
+- 막힌 probe 가 10초 동안 없으면 busy 를 풉니다.
 
 ### 6.5 Controller 재시작 시 Reconcile
 
@@ -886,7 +898,10 @@ controller 는 상태의 원천을 "k8s 의 실제 pod 목록 + shim 의 자기 
 요청의 lease** 를 함께 제시해야 하며, hub 와 controller 는 lease 에 적힌 것만 내줍니다. pod 가 침해되어도 그 pod 에 배정된
 page 를 넘어서지 못합니다.
 
-**한 tenant 의 독점 방지.** tenant 하나가 pool 에서 동시에 처리·대기할 수 있는 요청 수를 제한합니다(기본 64). 넘으면 바로 429 입니다.
+**한 tenant 의 독점 방지.** tenant 의 요청이 동시에 실행될 수 있는 pod 수를 `MaxConcurrency`(기본 5)로 제한합니다. 그 pod 들이 모두
+hard cap 에 이르면, 다른 pod 에 자리가 있어도 바로 429 입니다. 대기열에 두면 뒤에 있는 다른 tenant 까지 막히기 때문입니다.
+pool 의 pod 수보다 작게 두어야 효과가 있습니다. 동시 요청 수 제한도 pool(`maxRequestsPerTenant`)이나 tenant(`MaxRequests`)에 둘 수 있습니다
+(기본은 제한 없음).
 
 **전용보다 약한 점**
 
@@ -1105,12 +1120,11 @@ type LogSink interface {
 | 기본 queue timeout (page 설정의 기본값) | `--default-queue-timeout` | 30s |
 | 최대 queue timeout (page 값 clamp 상한) | `--max-queue-timeout` | 120s |
 | 기본 request timeout | `--default-request-timeout` | 60s |
-| tenant 기본 max concurrency (pod 수) | `--default-max-concurrency` | 5 |
+| tenant 기본 max concurrency (pod 수, 공유 pool 포함) | `--default-max-concurrency` | 5 |
 | pod 당 최대 동시 처리 수 (hard cap) | `--max-concurrency-per-pod` | 256 |
 | pod 당 목표 동시성 (scale-up 기준) | `--target-concurrency-per-pod` | 32 |
 | tenant 기본 idle TTL | `--default-idle-ttl` | 60s |
-| 공유 pool 목록 `이름=ServiceAccount,...` (6.7) | `--shared-pools` | - |
-| 공유 pool 에서 tenant 당 동시 요청 수 (처리+대기) | `--shared-pool-max-requests-per-tenant` | 64 |
+| 공유 pool 목록 `이름=ServiceAccount[:tenant 당 동시 요청 수],...` (6.7) | `--shared-pools` | - |
 | worker 이미지 (shim + workerd) | `--worker-image` | 릴리즈 이미지 |
 | worker namespace | `--worker-namespace` | `durupages-workers` |
 | hub 주소 (shim 에 전파; 스킴 필수) | `--hub-advertise-addr` | - |

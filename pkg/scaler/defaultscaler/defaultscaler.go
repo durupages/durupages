@@ -33,6 +33,9 @@ func New() *Scaler {
 //	desired = ceil(demand / targetConcurrencyPerPod)
 //	result  = clamp(desired, 1, maxPods)
 //
+// When requests wait for the CPU in every ready pod, it is one more than there are:
+// expensive requests need more pods long before there are target of them.
+//
 // targetConcurrencyPerPod comes from Defaults.TargetConcurrencyPerPod. maxPods
 // is the tenant Config.MaxConcurrency when positive, otherwise
 // Defaults.DefaultMaxConcurrency. The result is a plain target; the controller
@@ -49,6 +52,16 @@ func (s *Scaler) DesiredPods(ctx context.Context, st scaler.TenantScaleState) in
 		demand = 1
 	}
 	desired := (demand + target - 1) / target // ceil(demand/target)
+
+	busy := 0
+	for _, p := range st.ReadyPods {
+		if p.Busy {
+			busy++
+		}
+	}
+	if busy > 0 && busy == len(st.ReadyPods) {
+		desired = max(desired, busy+1)
+	}
 
 	maxPods := s.maxPods(st)
 	if desired < 1 {

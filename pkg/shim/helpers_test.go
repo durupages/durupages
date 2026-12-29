@@ -18,6 +18,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -137,11 +138,21 @@ type fakeInstance struct {
 	drained  bool
 	exitOnce sync.Once
 	exitCh   chan struct{}
+	block    atomic.Int64 // nanoseconds, see Probe
 }
 
 // exit makes the instance behave like a process that died.
 func (i *fakeInstance) exit()                   { i.exitOnce.Do(func() { close(i.exitCh) }); i.srv.Close() }
 func (i *fakeInstance) Exited() <-chan struct{} { return i.exitCh }
+
+// Probe takes as long as block says.
+func (i *fakeInstance) Probe(ctx context.Context) error {
+	select {
+	case <-time.After(time.Duration(i.block.Load())):
+	case <-ctx.Done():
+	}
+	return nil
+}
 
 func (i *fakeInstance) Endpoint() string                    { return i.endpoint }
 func (i *fakeInstance) WaitReady(ctx context.Context) error { return nil }

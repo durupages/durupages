@@ -213,6 +213,7 @@ func RunConformance(t *testing.T, factory func(t *testing.T) Harness) {
 			ID: "full",
 			Config: provider.TenantConfig{
 				Pool:           "free",
+				MaxRequests:    64,
 				MaxConcurrency: 5,
 				IdleTTL:        15 * time.Minute,
 				WorkerCPULimit: "1",

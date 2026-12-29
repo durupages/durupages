@@ -8,6 +8,8 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"errors"
+	"hash/fnv"
+	"io"
 	"log/slog"
 	"strconv"
 	"strings"
@@ -53,6 +55,11 @@ type pod struct {
 	loaded map[string]string
 	// tenants are those with a loaded page (pods of shared pools only).
 	tenants map[string]bool
+	// busy are the tenants whose requests wait for the CPU behind each other, as
+	// last reported by heartbeats.
+	busy map[string]bool
+	// running is inFlight by tenant.
+	running map[string]int
 	// lastSeen is when the pod last registered or sent a heartbeat.
 	lastSeen time.Time
 	// registrations counts how often the pod registered. It tells whether a
@@ -105,10 +112,11 @@ type waiter struct {
 	ctx      context.Context
 	tenantID string
 	pageID   string
+	maxPods  int // see tryReserve
 
 	mu      sync.Mutex
 	settled bool
-	result  chan *api.Lease // buffered (1)
+	result  chan *api.Lease // buffered (1); nil when the request is turned away
 }
 
 // ---- signalling helpers -------------------------------------------------
@@ -123,47 +131,98 @@ func (pl *pool) signalSlot() {
 
 // ---- slot reservation ---------------------------------------------------
 
-// tryReserve picks the best ready pod with a free slot for a tenant's page,
-// reserves a slot on it (increments inFlight) and returns it, or nil when the
-// whole pool is at the hard cap. The caller must hold pl.mu.
+// tryReserve picks the best ready pod with a free slot for a tenant's page and
+// reserves a slot on it (increments inFlight). It returns nil when every pod is at
+// the hard cap. The caller must hold pl.mu.
+//
+// maxPods (0 = no limit) is how many pods the tenant's requests may run on at a
+// time. full tells that there is room, but only on pods beyond that number:
+// waiting in line for the tenant's own would hold up all others.
 //
 // Preference: pods that already have the page loaded win, then those that run
-// something else of the tenant; among equally-preferred pods the least-loaded
-// one wins (spreads load and minimises lazy loads). Beyond its target
-// concurrency a pod is no longer preferred: otherwise a busy page would stay
+// something else of the tenant. They lose it at the target concurrency, and when
+// the tenant's requests wait for the CPU there: otherwise a busy page would stay
 // where it is and never use the pods that were added because of it.
-func (pl *pool) tryReserve(tenantID, pageID string) *pod {
-	cap := pl.c.opts.Defaults.MaxConcurrencyPerPod
-	target := pl.c.opts.Defaults.TargetConcurrencyPerPod
-	var best *pod
+func (pl *pool) tryReserve(tenantID, pageID string, maxPods int) (best *pod, full bool) {
+	limit := pl.c.opts.Defaults.MaxConcurrencyPerPod
+	onlyOwn := false
+	if maxPods > 0 {
+		n := 0
+		for _, p := range pl.pods {
+			if p.phase == phaseReady && p.running[tenantID] > 0 {
+				n++
+			}
+		}
+		onlyOwn = n >= maxPods
+	}
 	bestRank := 0
 	for _, p := range pl.pods {
-		if p.phase != phaseReady || p.inFlight >= cap {
+		if p.phase != phaseReady || p.inFlight >= limit {
 			continue
 		}
-		rank := 0
-		if _, loaded := p.loaded[pageID]; p.inFlight >= target {
-			// no preference
-		} else if loaded {
-			rank = 2
-		} else if p.tenants[tenantID] {
-			rank = 1
+		if onlyOwn && p.running[tenantID] == 0 {
+			full = true
+			continue
 		}
-		if best == nil || rank > bestRank || (rank == bestRank && p.inFlight < best.inFlight) {
+		rank := pl.rank(p, tenantID, pageID)
+		if best == nil || rank > bestRank || (rank == bestRank && p.before(best, tenantID, rank)) {
 			best, bestRank = p, rank
 		}
 	}
 	if best == nil {
-		return nil
+		return nil, full
 	}
 	best.inFlight++
+	if best.running == nil {
+		best.running = make(map[string]int)
+	}
+	best.running[tenantID]++
 	best.idleSince = time.Time{}
-	return best
+	return best, false
+}
+
+// rank tells how well a pod suits a request, more being better.
+func (pl *pool) rank(p *pod, tenantID, pageID string) int {
+	_, loaded := p.loaded[pageID]
+	switch {
+	case p.busy[tenantID]:
+		return -1
+	case p.inFlight >= pl.c.opts.Defaults.TargetConcurrencyPerPod:
+		return 0
+	case loaded:
+		return 2
+	case p.tenants[tenantID] || p.running[tenantID] > 0:
+		return 1
+	}
+	return 0
+}
+
+// before decides between two pods of the same rank. Where the tenant runs already,
+// the one with fewer of its requests comes first, elsewhere the one with fewer
+// requests. If they are equal it is always the same pod for a tenant, so that one
+// with little traffic settles on a single pod and lets go of the others.
+func (p *pod) before(other *pod, tenantID string, rank int) bool {
+	if a, b := p.running[tenantID], other.running[tenantID]; rank != 0 && a != b {
+		return a < b
+	}
+	if p.inFlight != other.inFlight {
+		return p.inFlight < other.inFlight
+	}
+	return p.affinity(tenantID) > other.affinity(tenantID)
+}
+
+func (p *pod) affinity(tenantID string) uint64 {
+	h := fnv.New64a()
+	_, _ = io.WriteString(h, tenantID+"/"+p.name)
+	return h.Sum64()
 }
 
 // releaseSlot decrements a pod's in-flight count (never below zero) and updates
 // its idle timestamp. The caller must hold pl.mu.
-func (pl *pool) releaseSlot(p *pod) {
+func (pl *pool) releaseSlot(p *pod, tenantID string) {
+	if p.running[tenantID]--; p.running[tenantID] <= 0 {
+		delete(p.running, tenantID)
+	}
 	if p.inFlight > 0 {
 		p.inFlight--
 	}
@@ -192,19 +251,23 @@ func (pl *pool) dispatch() {
 		pl.pendingPlacement = true
 		pl.mu.Unlock()
 
-		p := pl.reserveBlocking(w)
+		p, full := pl.reserveBlocking(w)
 
 		pl.mu.Lock()
 		pl.pendingPlacement = false
 		pl.mu.Unlock()
 
+		if full {
+			deliver(w, nil)
+			continue
+		}
 		if p == nil {
 			continue // waiter timed out; it emits TIMEOUT on its own
 		}
 		lease, err := c.buildLease(pl, p, w.tenantID, item.PageID)
 		if err != nil {
 			pl.mu.Lock()
-			pl.releaseSlot(p)
+			pl.releaseSlot(p, w.tenantID)
 			pl.mu.Unlock()
 			pl.signalSlot()
 			continue
@@ -218,26 +281,26 @@ func (pl *pool) dispatch() {
 
 // reserveBlocking waits until a slot is free for the waiter's page or the
 // waiter's context is done. It returns the reserved pod, or nil on timeout /
-// shutdown.
-func (pl *pool) reserveBlocking(w *waiter) *pod {
+// shutdown and when the request has to be turned away (full, see tryReserve).
+func (pl *pool) reserveBlocking(w *waiter) (p *pod, full bool) {
 	for {
 		pl.mu.Lock()
-		p := pl.tryReserve(w.tenantID, w.pageID)
+		p, full = pl.tryReserve(w.tenantID, w.pageID, w.maxPods)
 		pl.mu.Unlock()
-		if p != nil {
-			return p
+		if p != nil || full {
+			return p, full
 		}
 		select {
 		case <-pl.slotFreed:
 		case <-w.ctx.Done():
-			return nil
+			return nil, false
 		case <-pl.c.ctx.Done():
-			return nil
+			return nil, false
 		}
 	}
 }
 
-// deliver hands lease to the waiter under its settle lock. It returns false if
+// deliver hands lease (nil to turn it away) to the waiter under its settle lock. It returns false if
 // the waiter already settled (timed out), in which case the caller must release
 // the reserved slot.
 func deliver(w *waiter, lease *api.Lease) bool {
@@ -348,7 +411,7 @@ func (c *Controller) releaseLease(leaseID string) bool {
 	pl := c.getPool(poolID)
 	pl.mu.Lock()
 	if p := pl.pods[podName]; p != nil {
-		pl.releaseSlot(p)
+		pl.releaseSlot(p, tenantID)
 	}
 	pl.countLocked(tenantID, 0, -1)
 	pl.mu.Unlock()
@@ -448,6 +511,7 @@ func (c *Controller) scaleStateLocked(pl *pool, tenantObj *provider.Tenant) scal
 				InFlight:    p.inFlight,
 				IdleSince:   p.idleSince,
 				LoadedPages: pageKeys(p.loaded),
+				Busy:        p.busy[pl.tenantID],
 			})
 		case phaseCreating:
 			creating = append(creating, scaler.PodRef{Name: p.name})
@@ -589,13 +653,16 @@ func (s *routerServer) AcquireSlot(req *api.AcquireSlotRequest, stream api.Route
 	ctx, cancel := context.WithTimeout(stream.Context(), qt)
 	defer cancel()
 
-	if !pl.enter(tenantID) {
+	if !pl.enter(tenantID, pl.maxRequests(tenantObj)) {
 		return stream.Send(timeoutEvent())
 	}
 	defer pl.count(tenantID, -1, 0)
 
-	// Scale judgment runs on every request (ARCHITECTURE 6.4).
-	if !pl.shared {
+	maxPods := 0
+	if pl.shared {
+		maxPods = resolveMaxPods(tenantObj, c.opts.Defaults.MaxConcurrency)
+	} else {
+		// Scale judgment runs on every request (ARCHITECTURE 6.4).
 		c.maybeScaleUp(pl, tenantObj)
 	}
 
@@ -604,12 +671,17 @@ func (s *routerServer) AcquireSlot(req *api.AcquireSlotRequest, stream api.Route
 	pl.mu.Lock()
 	depth, _ := c.opts.Queue.Depth(ctx, pl.id)
 	if depth == 0 && !pl.pendingPlacement {
-		if p := pl.tryReserve(tenantID, pageID); p != nil {
+		p, full := pl.tryReserve(tenantID, pageID, maxPods)
+		if full {
+			pl.mu.Unlock()
+			return stream.Send(timeoutEvent())
+		}
+		if p != nil {
 			pl.mu.Unlock()
 			lease, err := c.buildLease(pl, p, tenantID, pageID)
 			if err != nil {
 				pl.mu.Lock()
-				pl.releaseSlot(p)
+				pl.releaseSlot(p, tenantID)
 				pl.mu.Unlock()
 				pl.signalSlot()
 				return status.Error(codes.Internal, "controller: lease signing failed")
@@ -620,7 +692,7 @@ func (s *routerServer) AcquireSlot(req *api.AcquireSlotRequest, stream api.Route
 	pl.mu.Unlock()
 
 	// Enqueue and wait for the dispatcher to pair us with a slot.
-	w := &waiter{ctx: ctx, tenantID: tenantID, pageID: pageID, result: make(chan *api.Lease, 1)}
+	w := &waiter{ctx: ctx, tenantID: tenantID, pageID: pageID, maxPods: maxPods, result: make(chan *api.Lease, 1)}
 	item := queue.Item{
 		ID:         randID(),
 		PageID:     pageID,
@@ -645,14 +717,13 @@ func (s *routerServer) AcquireSlot(req *api.AcquireSlotRequest, stream api.Route
 
 	select {
 	case lease := <-w.result:
-		return stream.Send(grantedEvent(lease))
+		return stream.Send(resultEvent(lease))
 	case <-ctx.Done():
 		w.mu.Lock()
 		if w.settled {
 			// The dispatcher delivered concurrently; honour the grant.
 			w.mu.Unlock()
-			lease := <-w.result
-			return stream.Send(grantedEvent(lease))
+			return stream.Send(resultEvent(<-w.result))
 		}
 		w.settled = true
 		w.mu.Unlock()
@@ -812,6 +883,10 @@ func (s *workerServer) Heartbeat(stream api.WorkerService_HeartbeatServer) error
 				loaded[lp.GetPageId()] = lp.GetDeploymentId()
 			}
 			p.loaded = loaded
+			p.busy = make(map[string]bool, len(req.GetBusyTenants()))
+			for _, id := range req.GetBusyTenants() {
+				p.busy[id] = true
+			}
 			if pl.shared {
 				p.tenants = make(map[string]bool)
 				for _, lp := range req.GetLoadedPages() {
@@ -892,6 +967,14 @@ func (c *Controller) deletePod(pl *pool, name string) {
 
 func grantedEvent(l *api.Lease) *api.AcquireSlotEvent {
 	return &api.AcquireSlotEvent{Event: &api.AcquireSlotEvent_Granted{Granted: l}}
+}
+
+// resultEvent is what a waiter was given.
+func resultEvent(l *api.Lease) *api.AcquireSlotEvent {
+	if l == nil {
+		return timeoutEvent()
+	}
+	return grantedEvent(l)
 }
 
 func queuedEvent(pos int) *api.AcquireSlotEvent {

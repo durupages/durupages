@@ -202,7 +202,8 @@ duru --tenant acme tenant set \
 | Flag | Field | Meaning |
 |---|---|---|
 | `--pool` | `pool` | Shared worker pool that serves the tenant; empty for Pods of its own |
-| `--max-concurrency` | `maxConcurrency` | Max worker Pods for the tenant |
+| `--max-requests` | `maxRequests` | Requests the tenant may have running and waiting in a shared pool; 0 = the pool's limit |
+| `--max-concurrency` | `maxConcurrency` | Max worker Pods for the tenant, its own or of a shared pool |
 | `--idle-ttl` | `idleTTL` | Idle time before a Pod is scaled down |
 | `--cpu-limit`, `--mem-limit` | `workerCPULimit`, `workerMemLimit` | Worker Pod resource limits |
 | `--pod-label`, `--pod-annotation` | `podLabels`, `podAnnotations` | Extra Pod metadata (repeatable `k=v`) |
@@ -235,8 +236,10 @@ duru --tenant acme tenant set --pool free
 duru --tenant acme tenant set --pool ""      # back to its own Pods
 ```
 
-The pool has to exist on the controller (`sharedPools` in the Helm chart). The other
-settings above apply only to a tenant's own Pods.
+The pool has to exist on the controller (`sharedPools` in the Helm chart). There,
+`--max-concurrency` is how many of its Pods the tenant's requests run on at a time, and
+`--max-requests` turns further requests away with 429. The other settings above apply
+only to a tenant's own Pods.
 
 ---
 

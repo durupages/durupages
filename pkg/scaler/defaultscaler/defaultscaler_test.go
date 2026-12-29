@@ -365,3 +365,24 @@ func refNames(refs []scaler.PodRef) []string {
 	}
 	return out
 }
+
+func TestDesiredPodsWhenBusy(t *testing.T) {
+	busy, calm := scaler.PodState{InFlight: 2, Busy: true}, scaler.PodState{InFlight: 2}
+	for name, tc := range map[string]struct {
+		ready []scaler.PodState
+		want  int
+	}{
+		"no pods":        {nil, 1},
+		"calm":           {[]scaler.PodState{calm}, 1},
+		"busy":           {[]scaler.PodState{busy}, 2},
+		"one has room":   {[]scaler.PodState{busy, calm}, 1},
+		"all busy":       {[]scaler.PodState{busy, busy}, 3},
+		"at the maximum": {[]scaler.PodState{busy, busy, busy}, 3},
+	} {
+		st := scaler.TenantScaleState{ReadyPods: tc.ready, InFlight: 2 * len(tc.ready),
+			Defaults: scaler.ScaleDefaults{TargetConcurrencyPerPod: 32, DefaultMaxConcurrency: 3}}
+		if got := defaultscaler.New().DesiredPods(t.Context(), st); got != tc.want {
+			t.Errorf("%s: %d, want %d", name, got, tc.want)
+		}
+	}
+}
