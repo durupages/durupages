@@ -662,6 +662,12 @@ flowchart TB
   (page 별 worker + 각자의 compatibility 설정/`Env`·`Secret` binding/ASSETS/tails).
   `Env` 와 `Secret` 은 worker 코드에서 동일하게 env binding 으로 접근하며, 차이는 로깅 시
   Secret 값의 자동 redaction 뿐입니다 (9.4).
+  예외로 이름이 `HYPERDRIVE_` 로 시작하는 Secret 은 PostgreSQL URL 로 해석합니다. `HYPERDRIVE_DB` 는
+  text 가 아니라 Cloudflare Hyperdrive 와 같은 형태의 `env.DB`(`connectionString` 등)로 노출되고,
+  worker 는 이 바인딩으로 **지정된 서버 하나에만** TCP 접속할 수 있습니다. workerd 의 global outbound 는
+  계속 사설 주소를 거부합니다. pooling 은 제공하지 않으므로 PgBouncer 등을 앞에 두어야 합니다
+  (worker 는 socket 을 요청 간에 재사용할 수 없습니다). worker pod 의 NetworkPolicy 에도 해당 서버로의
+  egress 를 별도로 허용해야 합니다 (8장).
 - 순수 static page(worker 없음)는 worker 경로로 lease 가 발급되지 않으므로 로드 대상이 아닙니다.
 - shim 은 controller heartbeat 이 5분간 없으면 self-terminate 합니다 (고아 pod 방지).
 
@@ -1024,6 +1030,7 @@ type LogSink interface {
   - 이벤트가 pod 를 떠나기 전(shim)에 수행되므로 **hub 전송 경로와 pod log(JSON Lines) 경로 모두**에
     동일하게 적용됩니다.
   - 값 매칭은 원문과 함께 일반적 인코딩 변형(URL-encoding, base64)도 대상으로 합니다.
+  - `HYPERDRIVE_*` Secret 은 worker 가 받는 접속 문자열이 저장된 값과 다르므로 비밀번호를 따로 매칭합니다.
   - 한계: 매우 짧은 Secret 값(기본 6자 미만)은 오탐이 커서 매칭에서 제외하며, 업로드/설정 시 경고합니다.
     부분 문자열·변형 조합까지의 완전한 차단은 보장하지 않습니다 (best-effort 명시).
 - **크기 제한**: 요청당 logs 최대 건수/바이트(기본 256건 / 128KiB), 초과분은 truncation 마킹.

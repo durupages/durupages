@@ -39,6 +39,19 @@ func TestRedactStringTable(t *testing.T) {
 	}
 }
 
+// A page logs the connection string workerd gives it, whose host differs from
+// the stored Secret.
+func TestRedactDatabasePassword(t *testing.T) {
+	r := newRedactor(map[string]string{"HYPERDRIVE_DB": "postgres://app:p%40ss$word@10.0.0.7:5432/site"})
+	for _, password := range []string{"p@ss$word", "p%40ss$word", "p%40ss%24word"} {
+		got := r.redactString("postgres://app:" + password + "@abc.hyperdrive.local:5432/site")
+		want := "postgres://app:[REDACTED:HYPERDRIVE_DB]@abc.hyperdrive.local:5432/site"
+		if got != want {
+			t.Errorf("password %q: got %q, want %q", password, got, want)
+		}
+	}
+}
+
 func TestRedactHeadersTable(t *testing.T) {
 	secret := "supersecretvalue"
 	r := newRedactor(map[string]string{"TOKEN": secret})

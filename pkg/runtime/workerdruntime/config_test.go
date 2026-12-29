@@ -7,6 +7,7 @@ import (
 	"flag"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/durupages/durupages/pkg/manifest"
@@ -92,6 +93,41 @@ func checkGolden(t *testing.T, name string, got []byte) {
 	}
 	if string(got) != string(want) {
 		t.Errorf("%s mismatch:\n--- got ---\n%s\n--- want ---\n%s", name, got, want)
+	}
+}
+
+func TestGenerateConfigDatabaseGolden(t *testing.T) {
+	spec := goldenSpec(t)
+	spec.Pages = spec.Pages[:1]
+	spec.Pages[0].Secret["HYPERDRIVE_DB"] = "postgres://app:p%40ss@10.0.0.7:6432/site"
+	// Env is readable through the admin API, so it never becomes a database.
+	spec.Pages[0].Env["HYPERDRIVE_ENV"] = "plain"
+	gen, err := generateConfig(spec, 8788)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkGolden(t, "config-database.capnp.golden", gen.Capnp)
+}
+
+func TestGenerateConfigDatabaseErrors(t *testing.T) {
+	const dsn = "postgres://app:leaky-value@10.0.0.7:5432/site"
+	for name, secret := range map[string]map[string]string{
+		"clashes with a secret": {"HYPERDRIVE_TOKEN": dsn, "TOKEN": "x"},
+		"clashes with an env":   {"HYPERDRIVE_REGION": dsn},
+		"clashes with ASSETS":   {"HYPERDRIVE_ASSETS": dsn},
+		"not a database":        {"HYPERDRIVE_DB": "leaky-value"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			spec := goldenSpec(t)
+			spec.Pages[0].Secret = secret
+			_, err := generateConfig(spec, 8788)
+			if err == nil {
+				t.Fatal("want an error")
+			}
+			if strings.Contains(err.Error(), "leaky-value") {
+				t.Errorf("error quotes the secret: %v", err)
+			}
+		})
 	}
 }
 
