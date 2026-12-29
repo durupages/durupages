@@ -210,6 +210,7 @@ var RouterService_ServiceDesc = grpc.ServiceDesc{
 }
 
 const (
+	WorkerService_Join_FullMethodName          = "/durupages.v1.WorkerService/Join"
 	WorkerService_Register_FullMethodName      = "/durupages.v1.WorkerService/Register"
 	WorkerService_Heartbeat_FullMethodName     = "/durupages.v1.WorkerService/Heartbeat"
 	WorkerService_GetPageConfig_FullMethodName = "/durupages.v1.WorkerService/GetPageConfig"
@@ -219,6 +220,9 @@ const (
 //
 // For semantics around ctx use and closing/ending streaming RPCs, please refer to https://pkg.go.dev/google.golang.org/grpc/?tab=doc#ClientConn.NewStream.
 type WorkerServiceClient interface {
+	// Join gives a pod of a shared pool its worker JWT. Pods the controller
+	// creates are born with one.
+	Join(ctx context.Context, in *JoinRequest, opts ...grpc.CallOption) (*JoinResponse, error)
 	// Register reports shim startup; the pod becomes Ready immediately after
 	// (no bundles are preloaded — loading is lease-driven).
 	Register(ctx context.Context, in *RegisterRequest, opts ...grpc.CallOption) (*RegisterResponse, error)
@@ -237,6 +241,16 @@ type workerServiceClient struct {
 
 func NewWorkerServiceClient(cc grpc.ClientConnInterface) WorkerServiceClient {
 	return &workerServiceClient{cc}
+}
+
+func (c *workerServiceClient) Join(ctx context.Context, in *JoinRequest, opts ...grpc.CallOption) (*JoinResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(JoinResponse)
+	err := c.cc.Invoke(ctx, WorkerService_Join_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 func (c *workerServiceClient) Register(ctx context.Context, in *RegisterRequest, opts ...grpc.CallOption) (*RegisterResponse, error) {
@@ -276,6 +290,9 @@ func (c *workerServiceClient) GetPageConfig(ctx context.Context, in *GetPageConf
 // All implementations must embed UnimplementedWorkerServiceServer
 // for forward compatibility.
 type WorkerServiceServer interface {
+	// Join gives a pod of a shared pool its worker JWT. Pods the controller
+	// creates are born with one.
+	Join(context.Context, *JoinRequest) (*JoinResponse, error)
 	// Register reports shim startup; the pod becomes Ready immediately after
 	// (no bundles are preloaded — loading is lease-driven).
 	Register(context.Context, *RegisterRequest) (*RegisterResponse, error)
@@ -296,6 +313,9 @@ type WorkerServiceServer interface {
 // pointer dereference when methods are called.
 type UnimplementedWorkerServiceServer struct{}
 
+func (UnimplementedWorkerServiceServer) Join(context.Context, *JoinRequest) (*JoinResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method Join not implemented")
+}
 func (UnimplementedWorkerServiceServer) Register(context.Context, *RegisterRequest) (*RegisterResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method Register not implemented")
 }
@@ -324,6 +344,24 @@ func RegisterWorkerServiceServer(s grpc.ServiceRegistrar, srv WorkerServiceServe
 		t.testEmbeddedByValue()
 	}
 	s.RegisterService(&WorkerService_ServiceDesc, srv)
+}
+
+func _WorkerService_Join_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(JoinRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(WorkerServiceServer).Join(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: WorkerService_Join_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(WorkerServiceServer).Join(ctx, req.(*JoinRequest))
+	}
+	return interceptor(ctx, in, info, handler)
 }
 
 func _WorkerService_Register_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
@@ -376,6 +414,10 @@ var WorkerService_ServiceDesc = grpc.ServiceDesc{
 	ServiceName: "durupages.v1.WorkerService",
 	HandlerType: (*WorkerServiceServer)(nil),
 	Methods: []grpc.MethodDesc{
+		{
+			MethodName: "Join",
+			Handler:    _WorkerService_Join_Handler,
+		},
 		{
 			MethodName: "Register",
 			Handler:    _WorkerService_Register_Handler,

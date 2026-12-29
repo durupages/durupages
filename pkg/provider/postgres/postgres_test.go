@@ -112,6 +112,8 @@ func TestPageConfigLogsEnabledFalse(t *testing.T) {
 
 func TestTenantConfigJSONRoundtrip(t *testing.T) {
 	cfg := provider.TenantConfig{
+		Pool:           "free",
+		MaxRequests:    64,
 		MaxConcurrency: 4,
 		IdleTTL:        15 * time.Minute,
 		WorkerCPULimit: "1",

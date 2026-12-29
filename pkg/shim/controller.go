@@ -37,10 +37,13 @@ func (s *Shim) runController(ctx context.Context) {
 	}
 	defer closeConn()
 
-	s.register(ctx, client)
-
 	var firstFail time.Time
 	for ctx.Err() == nil {
+		// Again after every interruption: a controller that restarted knows
+		// nothing of this pod. One that is leaving has no reason to be known.
+		if !s.leaving.Load() {
+			s.register(ctx, client)
+		}
 		sentOK, err := s.heartbeatSession(ctx, client)
 		if sentOK {
 			firstFail = time.Time{}
@@ -86,6 +89,7 @@ func (s *Shim) register(ctx context.Context, client api.WorkerServiceClient) {
 	for attempt := 0; attempt < 3 && ctx.Err() == nil; attempt++ {
 		_, err := client.Register(s.authCtx(ctx), req)
 		if err == nil {
+			s.registered.Store(true)
 			return
 		}
 		// The last attempt is the one that decides this pod's fate, so it is
@@ -119,8 +123,21 @@ func (s *Shim) heartbeatSession(ctx context.Context, client api.WorkerServiceCli
 		return false, err
 	}
 
+	// The controller answers heartbeats one by one, in order. leaveAt is the first
+	// one that announced that the pod is leaving.
+	var sent, leaveAt atomic.Int64
+	send := func() error {
+		req := s.heartbeatRequest()
+		n := sent.Add(1)
+		if s.leaving.Load() && req.GetState() == "draining" {
+			leaveAt.CompareAndSwap(0, n)
+		}
+		return stream.Send(req)
+	}
+
 	recvErr := make(chan error, 1)
 	go func() {
+		received := int64(0)
 		for {
 			resp, rerr := stream.Recv()
 			if rerr != nil {
@@ -128,6 +145,10 @@ func (s *Shim) heartbeatSession(ctx context.Context, client api.WorkerServiceCli
 				return
 			}
 			s.applyHeartbeatResponse(resp)
+			received++
+			if at := leaveAt.Load(); at > 0 && received >= at {
+				s.leaveOnce.Do(func() { close(s.leaveSeen) })
+			}
 		}
 	}()
 
@@ -135,7 +156,7 @@ func (s *Shim) heartbeatSession(ctx context.Context, client api.WorkerServiceCli
 	defer ticker.Stop()
 
 	// Send the first heartbeat immediately.
-	if err := stream.Send(s.heartbeatRequest()); err != nil {
+	if err := send(); err != nil {
 		return false, err
 	}
 	sentOK = true
@@ -148,31 +169,47 @@ func (s *Shim) heartbeatSession(ctx context.Context, client api.WorkerServiceCli
 		case rerr := <-recvErr:
 			return sentOK, rerr
 		case <-ticker.C:
-			if err := stream.Send(s.heartbeatRequest()); err != nil {
+			if err := send(); err != nil {
+				return sentOK, err
+			}
+		case <-s.heartbeatNow:
+			if err := send(); err != nil {
 				return sentOK, err
 			}
 		}
 	}
 }
 
+// beatNow sends the next heartbeat without waiting for its turn.
+func (s *Shim) beatNow() {
+	select {
+	case s.heartbeatNow <- struct{}{}:
+	default: // one is due already
+	}
+}
+
 // heartbeatRequest snapshots the current pod state for a heartbeat.
 func (s *Shim) heartbeatRequest() *api.HeartbeatRequest {
-	inFlight := int64(0)
-	if li := s.current.Load(); li != nil {
-		inFlight = atomic.LoadInt64(&li.inFlight)
-	}
-
-	s.mu.Lock()
-	loaded := make([]*api.LoadedPage, 0, len(s.active))
-	for pageID, depID := range s.active {
-		loaded = append(loaded, &api.LoadedPage{PageId: pageID, DeploymentId: depID})
-	}
-	s.mu.Unlock()
+	var loaded []*api.LoadedPage
+	var busy []string
+	inFlight, _ := s.eachTenant(func(t *tenant, pages map[string]string) {
+		if t.busy.Load() {
+			busy = append(busy, t.id)
+		}
+		for pageID, depID := range pages {
+			page := &api.LoadedPage{PageId: pageID, DeploymentId: depID}
+			if s.opts.Pool != "" {
+				page.TenantId = t.id
+			}
+			loaded = append(loaded, page)
+		}
+	})
 
 	return &api.HeartbeatRequest{
 		State:       s.state(inFlight),
 		InFlight:    inFlight,
 		LoadedPages: loaded,
+		BusyTenants: busy,
 	}
 }
 
@@ -181,7 +218,7 @@ func (s *Shim) applyHeartbeatResponse(resp *api.HeartbeatResponse) {
 	if resp == nil {
 		return
 	}
-	if resp.GetDrain() {
+	if resp.GetDrain() && s.opts.Pool == "" {
 		s.setDraining(true)
 	}
 	if jwt := resp.GetRenewedJwt(); jwt != "" {
@@ -193,13 +230,13 @@ func (s *Shim) applyHeartbeatResponse(resp *api.HeartbeatResponse) {
 
 // state returns the reported lifecycle state string.
 func (s *Shim) state(inFlight int64) string {
-	if s.isDraining() {
+	if s.isDraining() || s.leaving.Load() {
 		return "draining"
 	}
 	if inFlight > 0 {
 		return "serving"
 	}
-	if li := s.current.Load(); li != nil {
+	if _, running := s.eachTenant(nil); running > 0 {
 		return "idle"
 	}
 	return "ready"

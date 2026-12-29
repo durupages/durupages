@@ -34,19 +34,32 @@ type Claims struct {
 	// Pod is the worker pod name, carried in the JWT "sub" claim.
 	Pod string
 	// Tenant is the tenant the pod is scoped to, carried in the "tenant" claim.
+	// Empty for a pod of a shared pool.
 	Tenant string
+	// Pool is the shared pool the pod belongs to, carried in the "pool" claim.
+	// Such a pod is not entitled to anything of a tenant by its token alone: it
+	// also has to show the lease of a request for it (see LeaseClaims).
+	Pool string
 }
 
 // registeredClaims is the on-the-wire claim set: the standard registered claims
 // plus the custom tenant claim. The pod name rides in RegisteredClaims.Subject.
 type registeredClaims struct {
 	Tenant string `json:"tenant"`
+	Pool   string `json:"pool,omitempty"`
+	// Page is only there to recognize lease tokens, which the same key signs.
+	Page string `json:"page,omitempty"`
 	jwt.RegisteredClaims
 }
 
-// Issue signs a worker token for pod/tenant valid for ttl. Each token gets a
-// random jti so otherwise-identical tokens remain distinguishable.
+// Issue signs a worker token for pod/tenant valid for ttl.
 func Issue(priv ed25519.PrivateKey, pod, tenant string, ttl time.Duration) (string, error) {
+	return IssueClaims(priv, Claims{Pod: pod, Tenant: tenant}, ttl)
+}
+
+// IssueClaims signs a worker token with the given claims, valid for ttl. Each
+// token gets a random jti so otherwise-identical tokens remain distinguishable.
+func IssueClaims(priv ed25519.PrivateKey, c Claims, ttl time.Duration) (string, error) {
 	if len(priv) != ed25519.PrivateKeySize {
 		return "", errors.New("workerauth: invalid ed25519 private key")
 	}
@@ -56,9 +69,10 @@ func Issue(priv ed25519.PrivateKey, pod, tenant string, ttl time.Duration) (stri
 	}
 	now := time.Now()
 	claims := registeredClaims{
-		Tenant: tenant,
+		Tenant: c.Tenant,
+		Pool:   c.Pool,
 		RegisteredClaims: jwt.RegisteredClaims{
-			Subject:   pod,
+			Subject:   c.Pod,
 			ID:        jti,
 			IssuedAt:  jwt.NewNumericDate(now),
 			ExpiresAt: jwt.NewNumericDate(now.Add(ttl)),
@@ -86,7 +100,11 @@ func Verify(pub ed25519.PublicKey, token string) (*Claims, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Claims{Pod: claims.Subject, Tenant: claims.Tenant}, nil
+	if claims.Page != "" {
+		// A lease is good for one page, a worker token for all of a tenant.
+		return nil, errors.New("workerauth: a lease is not a worker token")
+	}
+	return &Claims{Pod: claims.Subject, Tenant: claims.Tenant, Pool: claims.Pool}, nil
 }
 
 // GenerateKey returns a fresh Ed25519 key pair suitable for Issue/Verify.

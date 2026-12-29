@@ -287,6 +287,69 @@ worker:
   #        cost-center: platform
   podOverrides: {}
 
+# =============================================================================
+# Shared worker pools. By default every tenant gets worker pods of its own, which
+# the controller creates. A tenant whose configuration names a pool
+# (`duru tenant set --pool free`) is served by that pool's pods together with
+# others. Each pool is a Deployment with an HPA.
+#
+# Tenants in a pool are separate processes, not separate pods: weaker isolation in
+# exchange for far fewer pods. Their pods also share one NetworkPolicy.
+#
+# sharedPools:
+#   free: {}
+#   trial:
+#     maxReplicas: 4
+# =============================================================================
+sharedPools: {}
+
+# Settings of every pool; an entry above overrides them.
+sharedPoolDefaults:
+  minReplicas: 2
+  maxReplicas: 10
+  # -- Average CPU use, in percent of the request below, to scale at (0 = off).
+  targetCPUUtilization: 70
+  # -- More `metrics` for the HPA. The pods serve Prometheus metrics on :9090,
+  #    durupages_worker_requests_in_flight among them; an adapter has to provide
+  #    them to the HPA.
+  metrics: []
+  resources:
+    requests:
+      cpu: 500m
+      memory: 1Gi
+    limits:
+      cpu: "2"
+      memory: 2Gi
+  # -- Tenants with a running process per pod. An idle one makes room for the next.
+  #    A small site takes about 30 MB, plus what its pages use.
+  maxTenantsPerPod: 20
+  # -- How long the process of a tenant without requests is kept.
+  tenantIdle: 10m
+  # -- Requests one tenant may have running and waiting in the pool (0 = no limit).
+  #    Further ones are answered with 429. `maxRequests` of a tenant overrides it.
+  maxRequestsPerTenant: 0
+  # -- Threads per tenant. Tenants do not hold each other up either way, only
+  #    pages of the same tenant do.
+  threads: 1
+  # -- Memory cap of each page in MiB (0 = none).
+  isolateHeapLimitMb: 128
+  # -- CPU time a request may use ("0" = no limit).
+  requestCpuLimit: 10s
+  # -- How long a pod that is removed goes on with its requests.
+  drainTimeoutSeconds: 60
+  # -- ConfigMap in the worker namespace with the CA of the controller and the hub.
+  #    Required with tls.enabled, unless tls.caSecret.systemRoots.
+  caConfigMap:
+    name: ""
+    key: ca.crt
+  podLabels: {}
+  podAnnotations: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  priorityClassName: ""
+  runtimeClassName: ""
+
 # NetworkPolicy applied in the worker namespace (see ARCHITECTURE section 8).
 # Toggle off if your CNI does not enforce NetworkPolicy.
 networkPolicy:
@@ -396,6 +459,8 @@ controller:
   defaultQueueTimeout: 30s
   maxQueueTimeout: 120s
   defaultRequestTimeout: 60s
+  # -- Pods a tenant may use at a time, its own or of a shared pool. Keep it below
+  #    maxReplicas of a pool, or one tenant can fill all of them.
   defaultMaxConcurrency: 5
   maxConcurrencyPerPod: 256
   targetConcurrencyPerPod: 32

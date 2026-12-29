@@ -32,8 +32,11 @@ import (
 	"github.com/durupages/durupages/pkg/runtime"
 )
 
-// compile-time check that *Runtime satisfies the extension point.
-var _ runtime.Runtime = (*Runtime)(nil)
+// compile-time checks of the extension points.
+var (
+	_ runtime.Runtime = (*Runtime)(nil)
+	_ runtime.Prober  = (*instance)(nil)
+)
 
 // maxOutputLine bounds how much of one workerd output line is held in memory.
 const maxOutputLine = 1 << 20
@@ -268,6 +271,10 @@ func (i *instance) SetInFlightFunc(f func() int) {
 	i.mu.Unlock()
 }
 
+// Exited is closed when the process has ended, for whatever reason. The shim then
+// launches a new instance for the next request.
+func (i *instance) Exited() <-chan struct{} { return i.done }
+
 // WaitReady polls the entry socket until a TCP connect plus a HEAD both
 // succeed, the context is cancelled, or the process exits.
 func (i *instance) WaitReady(ctx context.Context) error {
@@ -294,17 +301,28 @@ func (i *instance) probe(ctx context.Context, client *http.Client) bool {
 		return false
 	}
 	_ = conn.Close()
+	return i.head(ctx, client) == nil
+}
+
+// head sends a request that the entry worker answers without calling a page.
+func (i *instance) head(ctx context.Context, client *http.Client) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodHead, "http://"+i.endpoint+"/", nil)
 	if err != nil {
-		return false
+		return err
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return false
+		return err
 	}
-	_ = resp.Body.Close()
-	return true
+	return resp.Body.Close()
 }
+
+// probeClient opens a connection per probe. With several threads workerd picks
+// the one for it as it does for a request.
+var probeClient = &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
+
+// Probe implements runtime.Prober.
+func (i *instance) Probe(ctx context.Context) error { return i.head(ctx, probeClient) }
 
 // Drain waits for the shim-tracked in-flight count to reach zero, or ctx done.
 func (i *instance) Drain(ctx context.Context) error {

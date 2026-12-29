@@ -164,7 +164,7 @@ func TestFetchBundleOverTLS(t *testing.T) {
 	}
 	s := newTLSTestShim(t, Options{HubAddr: hubAddr, HubTLS: cfg})
 
-	dep, err := s.fetchBundle(context.Background(), "page-1", "dep-1")
+	dep, err := s.tenant(s.opts.TenantID).fetchBundle(context.Background(), "page-1", "dep-1")
 	if err != nil {
 		t.Fatalf("fetch over TLS: %v", err)
 	}
@@ -190,7 +190,7 @@ func TestFetchBundleTLSRejectsUnknownCA(t *testing.T) {
 	}
 	s := newTLSTestShim(t, Options{HubAddr: hubAddr, HubTLS: cfg})
 
-	_, err = s.fetchBundle(context.Background(), "page-1", "dep-1")
+	_, err = s.tenant(s.opts.TenantID).fetchBundle(context.Background(), "page-1", "dep-1")
 	if err == nil {
 		t.Fatal("a hub certificate from an untrusted CA was accepted")
 	}
@@ -212,7 +212,7 @@ func TestFetchBundleTLSRejectsWrongServerName(t *testing.T) {
 	}
 	s := newTLSTestShim(t, Options{HubAddr: hubAddr, HubTLS: cfg})
 
-	if _, err := s.fetchBundle(context.Background(), "page-1", "dep-1"); err == nil {
+	if _, err := s.tenant(s.opts.TenantID).fetchBundle(context.Background(), "page-1", "dep-1"); err == nil {
 		t.Fatal("a certificate issued for another host was accepted")
 	}
 }
@@ -228,7 +228,7 @@ func TestFetchBundlePlaintextUnchanged(t *testing.T) {
 	if s.httpClient != http.DefaultClient {
 		t.Error("no TLS and no HTTPClient should leave the default client in place")
 	}
-	if _, err := s.fetchBundle(context.Background(), "page-1", "dep-1"); err != nil {
+	if _, err := s.tenant(s.opts.TenantID).fetchBundle(context.Background(), "page-1", "dep-1"); err != nil {
 		t.Fatalf("plaintext fetch: %v", err)
 	}
 }
@@ -328,7 +328,7 @@ func TestControllerDialOverTLS(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	dep := &deployment{pageID: "page-1", deploymentID: "dep-1"}
-	if err := s.fetchPageConfig(ctx, dep); err != nil {
+	if err := s.tenant(s.opts.TenantID).fetchPageConfig(ctx, dep); err != nil {
 		t.Fatalf("page config over TLS: %v", err)
 	}
 	if dep.env["MODE"] != "prod" || dep.secret["TOKEN"] != "s3cret" {
@@ -351,7 +351,7 @@ func TestControllerDialTLSRejectsUnknownCA(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	dep := &deployment{pageID: "page-1", deploymentID: "dep-1"}
-	if err := s.fetchPageConfig(ctx, dep); err == nil {
+	if err := s.tenant(s.opts.TenantID).fetchPageConfig(ctx, dep); err == nil {
 		t.Fatal("a controller certificate from an untrusted CA was accepted")
 	}
 }
@@ -370,7 +370,7 @@ func TestControllerTLSIgnoredWithInjectedClient(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	dep := &deployment{pageID: "page-1", deploymentID: "dep-1"}
-	if err := s.fetchPageConfig(ctx, dep); err != nil {
+	if err := s.tenant(s.opts.TenantID).fetchPageConfig(ctx, dep); err != nil {
 		t.Fatalf("injected client should still be used: %v", err)
 	}
 }

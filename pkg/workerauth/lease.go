@@ -16,12 +16,18 @@ import (
 // The controller issues a lease token per granted slot; the router forwards
 // it in the X-DuruPages-Lease header and the shim verifies it before letting
 // the request reach the runtime.
+//
+// A pod of a shared pool also shows it to the hub and the controller, which hand
+// out the bundle and the configuration of exactly the page it names.
 type LeaseClaims struct {
 	LeaseID      string
 	TenantID     string
 	PageID       string
 	DeploymentID string
 	RequestID    string
+	// Pool is the shared pool the request was assigned to, empty for a tenant's
+	// own pods.
+	Pool string
 }
 
 type leaseRegisteredClaims struct {
@@ -30,6 +36,7 @@ type leaseRegisteredClaims struct {
 	Page       string `json:"page"`
 	Deployment string `json:"dep"`
 	Request    string `json:"req"`
+	Pool       string `json:"pool,omitempty"`
 }
 
 // IssueLease signs lease claims with the controller's ed25519 key. The ttl
@@ -49,6 +56,7 @@ func IssueLease(priv ed25519.PrivateKey, c LeaseClaims, ttl time.Duration) (stri
 		Page:       c.PageID,
 		Deployment: c.DeploymentID,
 		Request:    c.RequestID,
+		Pool:       c.Pool,
 	}
 	return jwt.NewWithClaims(jwt.SigningMethodEdDSA, claims).SignedString(priv)
 }
@@ -74,5 +82,6 @@ func VerifyLease(pub ed25519.PublicKey, token string) (*LeaseClaims, error) {
 		PageID:       claims.Page,
 		DeploymentID: claims.Deployment,
 		RequestID:    claims.Request,
+		Pool:         claims.Pool,
 	}, nil
 }

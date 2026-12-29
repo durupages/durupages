@@ -273,6 +273,36 @@ Changing `worker.podOverrides` rolls the controller (its checksum is on the
 controller's own pod template); the new configuration applies to worker pods
 created after that roll, not to ones already running.
 
+## Shared worker pools
+
+By default every tenant gets worker pods of its own, created by the controller.
+`sharedPools` adds pools whose pods serve several tenants, each in a process of its
+own. They suit many small tenants; keep tenants that need strong isolation on their
+own pods (ARCHITECTURE section 6.7 has the differences).
+
+```yaml
+sharedPools:
+  free: {}                 # everything from sharedPoolDefaults
+  trial:
+    maxReplicas: 4
+    maxTenantsPerPod: 10
+```
+
+Put a tenant into a pool with `duru --tenant acme tenant set --pool free`.
+
+- The HPA scales on CPU, which needs metrics-server. `sharedPoolDefaults.metrics` takes
+  further metrics; the pods serve `durupages_worker_requests_in_flight`,
+  `durupages_worker_tenants_running` and `durupages_worker_tenants_busy` on
+  `:9090/metrics`, and an adapter has to provide them to the HPA.
+- A tenant stays on one pod until its requests wait for the CPU there, and then uses
+  more, up to `maxConcurrency` (default `controller.defaultMaxConcurrency`). Keep that
+  below the pool's `maxReplicas`, or one tenant can fill all pods.
+- `resources.limits.memory` has to cover `maxTenantsPerPod` processes: about 30 MB each,
+  plus up to `isolateHeapLimitMb` for every page in use.
+- With `tls.enabled`, the pods read the CA from `caConfigMap` in the worker namespace.
+- Remove a pool only after moving its tenants out. The requests of a tenant whose pool
+  does not exist are refused.
+
 ## What gets installed
 
 | Kind | Name | Notes |
@@ -287,6 +317,8 @@ created after that roll, not to ones already running.
 | Namespace | `workerNamespace` | guarded by `createWorkerNamespace` |
 | ServiceAccount | `durupages-worker-noperm` | in the worker namespace, `automountServiceAccountToken: false` |
 | Role + RoleBinding | `<release>-worker-pods` | controller may get/list/watch/create/delete pods in the worker namespace |
+| ServiceAccount, Deployment, HorizontalPodAutoscaler, PodDisruptionBudget | `<release>-pool-<name>` | one of each per `sharedPools` entry, in the worker namespace |
+| ClusterRole + ClusterRoleBinding | `<namespace>-<release>-token-review` | only with `sharedPools`: lets the controller check the tokens pods join with |
 | NetworkPolicy | `<release>-worker` | default-deny; see below. Toggle with `networkPolicy.enabled` |
 | ConfigMap | `<release>-worker-pod-overrides` | only when `worker.podOverrides` is non-empty |
 | Secret | `<release>-worker-jwt` | unless `workerJwt.existingSecret` |
@@ -300,7 +332,8 @@ created after that roll, not to ones already running.
 ## NetworkPolicy (worker namespace)
 
 Implements ARCHITECTURE section 8. Applied to pods labelled
-`app.kubernetes.io/name: durupages-worker`:
+`app.kubernetes.io/name: durupages-worker` (a tenant's own) or
+`durupages-worker-pool` (shared pools):
 
 - **Ingress**: only from the controller and router pods (release namespace).
 - **Egress**: only to the controller Service, the hub Service (bundle + log
@@ -353,6 +386,9 @@ policy with `networkPolicy.enabled=false` where the CNI has no enforcement.
 | `worker.threads` | `""` | Threads that serve requests in a worker pod (`DURUPAGES_WORKERD_THREADS`); empty = 4 |
 | `worker.bundleMinIdle` | `""` | `DURUPAGES_BUNDLE_MIN_IDLE` propagated to workers |
 | `worker.bundleCacheMaxBytes` | `""` | `DURUPAGES_BUNDLE_CACHE_MAX_BYTES` propagated to workers |
+| `sharedPools` | `{}` | Worker pools that tenants share, by name; see [Shared worker pools](#shared-worker-pools) |
+| `sharedPoolDefaults.*` | see values | Settings of every pool, overridden by its entry |
+| `sharedPoolDefaults.maxRequestsPerTenant` | `0` | Requests one tenant may have running and waiting in a shared pool; 0 = no limit |
 | `worker.podOverrides` | `{}` | Cluster-wide scheduling/metadata for **every** worker pod — see [Worker pod overrides](#worker-pod-overrides) |
 | `networkPolicy.enabled` | `true` | Toggle the worker NetworkPolicy |
 | `networkPolicy.clusterCIDRs` | RFC1918 blocks | CIDRs excluded from worker external egress |
@@ -360,7 +396,7 @@ policy with `networkPolicy.enabled=false` where the CNI has no enforcement.
 | `controller.defaultQueueTimeout` | `30s` | `--default-queue-timeout` |
 | `controller.maxQueueTimeout` | `120s` | `--max-queue-timeout` |
 | `controller.defaultRequestTimeout` | `60s` | `--default-request-timeout` |
-| `controller.defaultMaxConcurrency` | `5` | `--default-max-concurrency` |
+| `controller.defaultMaxConcurrency` | `5` | Pods a tenant may use at a time, its own or of a shared pool (`--default-max-concurrency`) |
 | `controller.maxConcurrencyPerPod` | `256` | `--max-concurrency-per-pod` |
 | `controller.targetConcurrencyPerPod` | `32` | `--target-concurrency-per-pod` |
 | `controller.defaultIdleTTL` | `60s` | `--default-idle-ttl` |

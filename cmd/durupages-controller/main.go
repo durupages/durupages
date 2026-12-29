@@ -22,6 +22,7 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -124,6 +125,7 @@ type config struct {
 	heapLimitMB    int64
 	cpuLimit       string
 	threads        string
+	sharedPools    []controller.SharedPool
 
 	// Admin API (optional, separate port, unauthenticated).
 	adminEnabled   bool
@@ -234,6 +236,7 @@ func parseConfig(args []string, env getenv) (config, error) {
 		heapLimitMB    = fs.Int64("worker-isolate-heap-limit-mb", envOrInt64(env, "DURUPAGES_ISOLATE_HEAP_LIMIT_MB", 0), "memory cap of each page in a worker pod, in MiB (propagated; 0 = none)")
 		cpuLimit       = fs.String("worker-request-cpu-limit", envOr(env, "DURUPAGES_REQUEST_CPU_LIMIT", ""), "CPU time a request may use, e.g. 10s (propagated; empty = worker default of 30s, 0 = none)")
 		threads        = fs.String("worker-threads", envOr(env, "DURUPAGES_WORKERD_THREADS", ""), "threads that serve requests in a worker pod (propagated; empty = worker default of 4)")
+		sharedPools    = fs.String("shared-pools", envOr(env, "DURUPAGES_SHARED_POOLS", ""), "worker pools tenants can share, as name=serviceAccount[:maxRequestsPerTenant][,...]; their pods are not created by the controller")
 
 		adminEnabled   = fs.Bool("admin-enabled", envOr(env, "DURUPAGES_ADMIN_ENABLED", "false") == "true", "enable the unauthenticated admin API on --admin-listen")
 		adminListen    = fs.String("admin-listen", envOr(env, "DURUPAGES_ADMIN_LISTEN", ":9450"), "admin API listen address (separate port)")
@@ -332,6 +335,10 @@ func parseConfig(args []string, env getenv) (config, error) {
 	if cfg.heapLimitMB < 0 || cfg.heapLimitMB > workerdruntime.MaxHeapLimitMB {
 		return config{}, fmt.Errorf("--worker-isolate-heap-limit-mb must be between 0 and %d", workerdruntime.MaxHeapLimitMB)
 	}
+	var err error
+	if cfg.sharedPools, err = parseSharedPools(*sharedPools); err != nil {
+		return config{}, err
+	}
 	if cfg.cpuLimit != "" {
 		if d, err := time.ParseDuration(cfg.cpuLimit); err != nil || d < 0 {
 			return config{}, fmt.Errorf("--worker-request-cpu-limit %q is not a duration such as 10s", cfg.cpuLimit)
@@ -343,6 +350,43 @@ func parseConfig(args []string, env getenv) (config, error) {
 		}
 	}
 	return cfg, nil
+}
+
+// parseSharedPools parses "name=serviceAccount[:maxRequestsPerTenant][,...]".
+func parseSharedPools(s string) ([]controller.SharedPool, error) {
+	var out []controller.SharedPool
+	for _, item := range strings.Split(s, ",") {
+		if item = strings.TrimSpace(item); item == "" {
+			continue
+		}
+		name, sa, _ := strings.Cut(item, "=")
+		if name == "" || sa == "" {
+			return nil, fmt.Errorf("--shared-pools: %q is not name=serviceAccount", item)
+		}
+		pool := controller.SharedPool{Name: name}
+		var limit string
+		var limited bool
+		if pool.ServiceAccount, limit, limited = strings.Cut(sa, ":"); limited {
+			n, err := strconv.Atoi(limit)
+			if err != nil || n < 0 {
+				return nil, fmt.Errorf("--shared-pools: %q: the limit of requests per tenant is not a number", item)
+			}
+			pool.MaxRequestsPerTenant = n
+		}
+		if pool.ServiceAccount == "" {
+			return nil, fmt.Errorf("--shared-pools: %q is not name=serviceAccount", item)
+		}
+		out = append(out, pool)
+	}
+	return out, nil
+}
+
+func poolNames(pools []controller.SharedPool) []string {
+	var out []string
+	for _, p := range pools {
+		out = append(out, p.Name)
+	}
+	return out
 }
 
 // flagSet reports whether name was given on the command line, as opposed to
@@ -459,6 +503,8 @@ func run(cfg config) error {
 		IsolateHeapLimitMB:   int(cfg.heapLimitMB),
 		RequestCPULimit:      cfg.cpuLimit,
 		WorkerdThreads:       cfg.threads,
+		SharedPools:          cfg.sharedPools,
+		PodAuth:              pods,
 	})
 	if err != nil {
 		return fmt.Errorf("controller: %w", err)
@@ -531,6 +577,7 @@ func startAdminAPI(ctx context.Context, cfg config, prov *postgres.Provider, err
 		// Reported on every upload so `duru deploy` prints the URL this
 		// controller actually serves, rather than the client's own default.
 		PagesDomain: cfg.pagesDomain,
+		Pools:       poolNames(cfg.sharedPools),
 		// New rejects an unusable TempDir right here, so a controller that
 		// cannot extract uploads (read-only root filesystem, no writable
 		// volume) fails to start instead of failing on the first deployment.

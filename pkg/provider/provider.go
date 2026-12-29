@@ -26,7 +26,15 @@ type Tenant struct {
 // TenantConfig controls worker pod scaling for a tenant. Zero values mean
 // "use the controller default".
 type TenantConfig struct {
-	// MaxConcurrency is the maximum number of worker pods for this tenant.
+	// Pool is the shared worker pool that serves the tenant. Empty gives the
+	// tenant pods of its own, which IdleTTL and everything below it are for: in a
+	// shared pool only the pool decides.
+	Pool string
+	// MaxRequests is how many requests the tenant may have running and waiting in
+	// a shared pool. Zero means the pool's limit, if it has one.
+	MaxRequests int
+	// MaxConcurrency is the maximum number of worker pods for this tenant: of its
+	// own, or of a shared pool that its requests run on at the same time.
 	MaxConcurrency int
 	// IdleTTL is how long an idle worker pod is kept before scale-down.
 	IdleTTL time.Duration

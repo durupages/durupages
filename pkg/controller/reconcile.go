@@ -9,7 +9,7 @@ import (
 )
 
 // reconcile is run once at startup (ARCHITECTURE 6.5). It lists live worker
-// pods and seeds each into its tenant's pool as a pending "creating" pod with
+// pods and seeds each into its pool as a pending "creating" pod with
 // an adoption deadline. A pod that registers within the window is adopted (its
 // Register moves it to ready); one that never registers is deleted by
 // scaleDownOnce after the window elapses. The controller thus recovers without
@@ -40,10 +40,10 @@ func (c *Controller) reconcile(ctx context.Context) {
 			_ = c.opts.Pods.Delete(ctx, ep.Name)
 			continue
 		}
-		t := c.getTenant(ep.TenantID)
-		t.mu.Lock()
-		if _, ok := t.pods[ep.Name]; !ok {
-			t.pods[ep.Name] = &pod{
+		pl := c.getPool(dedicatedPool(ep.TenantID))
+		pl.mu.Lock()
+		if _, ok := pl.pods[ep.Name]; !ok {
+			pl.pods[ep.Name] = &pod{
 				name:          ep.Name,
 				phase:         phaseCreating,
 				loaded:        map[string]string{},
@@ -52,7 +52,7 @@ func (c *Controller) reconcile(ctx context.Context) {
 				adoptDeadline: c.now().Add(adoptWindow),
 			}
 		}
-		t.mu.Unlock()
+		pl.mu.Unlock()
 	}
 }
 
@@ -78,13 +78,16 @@ func (c *Controller) scaleDownOnce(ctx context.Context) {
 
 	knownNames := make(map[string]struct{})
 
-	for _, t := range c.snapshotTenants() {
-		tenantObj := c.tenantConfig(ctx, t.id)
+	for _, pl := range c.snapshotPools() {
+		if pl.shared {
+			continue // see runSharedPools
+		}
+		tenantObj := c.tenantConfig(ctx, pl.tenantID)
 
-		t.mu.Lock()
-		st := c.scaleStateLocked(t, tenantObj)
+		pl.mu.Lock()
+		st := c.scaleStateLocked(pl, tenantObj)
 		var toDelete []string
-		for _, p := range t.pods {
+		for _, p := range pl.pods {
 			knownNames[p.name] = struct{}{}
 			if _, failed := failedNames[p.name]; failed {
 				// RestartPolicyNever makes this terminal: the pod will never
@@ -115,23 +118,23 @@ func (c *Controller) scaleDownOnce(ctx context.Context) {
 				}
 			}
 		}
-		t.mu.Unlock()
+		pl.mu.Unlock()
 
 		// Ask the scaler which idle pods to drain. Draining is announced to the
 		// shim via the next Heartbeat (drain=true); the pod is deleted once it
 		// reports no in-flight work, or by a later pass once its drain grace
 		// elapses. It is deliberately not deleted in this same pass.
 		for _, ref := range c.opts.Scaler.SelectScaleDown(ctx, st) {
-			t.mu.Lock()
-			if p := t.pods[ref.Name]; p != nil && p.phase == phaseReady {
+			pl.mu.Lock()
+			if p := pl.pods[ref.Name]; p != nil && p.phase == phaseReady {
 				p.phase = phaseDraining
 				p.drainDeadline = c.now().Add(c.opts.DrainGrace)
 			}
-			t.mu.Unlock()
+			pl.mu.Unlock()
 		}
 
 		for _, name := range toDelete {
-			c.deletePod(t, name)
+			c.deletePod(pl, name)
 		}
 	}
 
@@ -156,17 +159,20 @@ func (c *Controller) scaleDownOnce(ctx context.Context) {
 	// Drift: pods we track that have vanished from the cluster are forgotten,
 	// but only after a grace so freshly-created pods (not yet listed) survive.
 	forgetOlderThan := c.now().Add(-2 * c.opts.HeartbeatInterval)
-	for _, t := range c.snapshotTenants() {
-		t.mu.Lock()
-		for name, p := range t.pods {
+	for _, pl := range c.snapshotPools() {
+		if pl.shared {
+			continue
+		}
+		pl.mu.Lock()
+		for name, p := range pl.pods {
 			if _, ok := listedNames[name]; ok {
 				continue
 			}
 			if p.createdAt.Before(forgetOlderThan) {
-				delete(t.pods, name)
+				delete(pl.pods, name)
 			}
 		}
-		t.mu.Unlock()
+		pl.mu.Unlock()
 	}
 }
 
@@ -177,9 +183,9 @@ func (c *Controller) scaleDownOnce(ctx context.Context) {
 func (c *Controller) leaseWatchdog() {
 	now := c.now()
 	type expired struct {
-		leaseID  string
-		tenantID string
-		podName  string
+		leaseID string
+		poolID  string
+		podName string
 	}
 	var dead []expired
 
@@ -189,20 +195,25 @@ func (c *Controller) leaseWatchdog() {
 			continue
 		}
 		if now.After(lr.deadline.Add(c.opts.LeaseGrace)) {
-			dead = append(dead, expired{leaseID: id, tenantID: lr.tenantID, podName: lr.podName})
+			dead = append(dead, expired{leaseID: id, poolID: lr.poolID, podName: lr.podName})
 		}
 	}
 	c.leaseMu.Unlock()
 
 	for _, d := range dead {
 		c.releaseLease(d.leaseID)
-		t := c.getTenant(d.tenantID)
-		t.mu.Lock()
-		if p := t.pods[d.podName]; p != nil && p.phase != phaseDraining {
+		pl := c.getPool(d.poolID)
+		if pl.shared {
+			// The pod also serves others, and a request may take long for good
+			// reasons. Only the slot is taken back.
+			continue
+		}
+		pl.mu.Lock()
+		if p := pl.pods[d.podName]; p != nil && p.phase != phaseDraining {
 			p.phase = phaseDraining
 			p.drainDeadline = now.Add(c.opts.DrainGrace)
 		}
-		t.mu.Unlock()
-		c.deletePod(t, d.podName)
+		pl.mu.Unlock()
+		c.deletePod(pl, d.podName)
 	}
 }

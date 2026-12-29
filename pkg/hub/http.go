@@ -52,6 +52,7 @@ const (
 	reasonInvalidClaims      = "invalid_claims"
 	reasonTokenRejected      = "token_rejected"
 	reasonTenantMismatch     = "tenant_mismatch"
+	reasonLeaseRejected      = "lease_rejected"
 	reasonBundleNotFound     = "bundle_not_found"
 	reasonStorageError       = "storage_error"
 	reasonCacheEvicted       = "cache_entry_evicted"
@@ -163,7 +164,13 @@ func (h *Hub) handleBundle(b *bundleReq, r *http.Request, f bundleFile) {
 		b.fail(http.StatusUnauthorized, "unauthorized", authFailureReason(err), err)
 		return
 	}
-	if claims.Tenant != b.tenantID {
+	if claims.Pool != "" {
+		if err := h.checkLease(r, claims.Pool, b); err != nil {
+			b.fail(http.StatusForbidden, "forbidden", reasonLeaseRejected, err,
+				slog.String("pool", claims.Pool), slog.String("pod", claims.Pod))
+			return
+		}
+	} else if claims.Tenant != b.tenantID {
 		// Logged with the token's tenant claim (an identifier, not a
 		// credential) because a systematic mismatch means the controller issued
 		// the worker a token for the wrong tenant, which is invisible otherwise.
@@ -263,6 +270,19 @@ func (h *Hub) authenticate(r *http.Request) (*workerauth.Claims, error) {
 		return nil, errMissingBearerToken
 	}
 	return workerauth.Verify(h.jwtPub, auth[len(prefix):])
+}
+
+// checkLease decides whether a pod of a shared pool may have the bundle: only
+// with the lease of a request for that very deployment.
+func (h *Hub) checkLease(r *http.Request, pool string, b *bundleReq) error {
+	lease, err := workerauth.VerifyLease(h.jwtPub, r.Header.Get(api.HeaderLease))
+	if err != nil {
+		return err
+	}
+	if lease.Pool != pool || lease.TenantID != b.tenantID || lease.PageID != b.pageID || lease.DeploymentID != b.deploymentID {
+		return fmt.Errorf("lease is for pool %q, page %q, deployment %q", lease.Pool, lease.PageID, lease.DeploymentID)
+	}
+	return nil
 }
 
 // authFailureReason classifies a worker-JWT rejection into a stable token, so

@@ -12,6 +12,20 @@ import (
 	"github.com/durupages/durupages/pkg/binding"
 )
 
+func TestTenantPool(t *testing.T) {
+	f := newFakeProvider()
+	s := newTestServer(t, Options{Provider: f, Admin: f, Pools: []string{"free"}})
+	for pool, want := range map[string]int{"free": http.StatusOK, "": http.StatusOK, "typo": http.StatusBadRequest} {
+		rec := doJSON(t, s, http.MethodPost, "/v1/tenants", map[string]any{"id": "acme", "config": map[string]any{"pool": pool}})
+		if rec.Code != want {
+			t.Errorf("pool %q: %d %s, want %d", pool, rec.Code, rec.Body, want)
+		}
+		if got, _ := f.GetTenant(t.Context(), "acme"); want == http.StatusOK && got.Config.Pool != pool {
+			t.Errorf("stored pool = %q, want %q", got.Config.Pool, pool)
+		}
+	}
+}
+
 func TestPageBindings(t *testing.T) {
 	f := newFakeProvider()
 	f.seedTenant("acme")

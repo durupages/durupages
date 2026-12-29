@@ -4,9 +4,12 @@
 package main
 
 import (
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/durupages/durupages/pkg/controller"
 )
 
 // noEnv is an environment with nothing set.
@@ -264,6 +267,22 @@ func TestParseConfigIsolateHeapLimit(t *testing.T) {
 		}
 		if ok && strconv.FormatInt(cfg.heapLimitMB, 10) != value {
 			t.Errorf("%s: heapLimitMB = %d", value, cfg.heapLimitMB)
+		}
+	}
+}
+
+func TestParseConfigSharedPools(t *testing.T) {
+	cfg, err := parseConfig(requiredArgs("--shared-pools=free=pool-free, trial=pool-trial:64"), noEnv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []controller.SharedPool{{Name: "free", ServiceAccount: "pool-free"}, {Name: "trial", ServiceAccount: "pool-trial", MaxRequestsPerTenant: 64}}
+	if !slices.Equal(cfg.sharedPools, want) {
+		t.Errorf("sharedPools = %+v, want %+v", cfg.sharedPools, want)
+	}
+	for _, bad := range []string{"--shared-pools=free", "--shared-pools==sa", "--shared-pools=free=", "--shared-pools=free=:5", "--shared-pools=free=sa:", "--shared-pools=free=sa:-1"} {
+		if _, err := parseConfig(requiredArgs(bad), noEnv); err == nil {
+			t.Errorf("%s was accepted", bad)
 		}
 	}
 }

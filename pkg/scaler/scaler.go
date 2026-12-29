@@ -34,6 +34,8 @@ type PodState struct {
 	IdleSince time.Time
 	// LoadedPages lists pageIDs currently loaded in the pod.
 	LoadedPages []string
+	// Busy tells that requests wait for the CPU behind each other in the pod.
+	Busy bool
 }
 
 // ScaleDefaults carries controller-level defaults.

@@ -27,10 +27,14 @@ func (s *Shim) serveAssets(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.mu.Lock()
-	depID := s.active[pageID]
-	dep := s.deployments[depID]
-	s.mu.Unlock()
+	var depID string
+	var dep *deployment
+	if t := s.tenantOfPage(pageID); t != nil {
+		t.mu.Lock()
+		depID = t.active[pageID]
+		dep = t.deployments[depID]
+		t.mu.Unlock()
+	}
 	if dep == nil || dep.manifest == nil {
 		// The runtime asked for a page the shim is not serving: a stale workerd
 		// config, or a swap that dropped the page from the load set.

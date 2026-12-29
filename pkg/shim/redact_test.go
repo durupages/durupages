@@ -44,7 +44,7 @@ func TestRedactStringTable(t *testing.T) {
 // Pages sharing a pod name their Secrets independently, and a superseded
 // deployment still finishes the requests it was serving when it was replaced.
 func TestRedactorCoversEveryLoadedDeployment(t *testing.T) {
-	s := &Shim{
+	s := &tenant{
 		active: map[string]string{"a": "a2", "b": "b1"},
 		deployments: map[string]*deployment{
 			"a1": {pageID: "a", secret: map[string]string{"TOKEN": "token-of-a-before"}},

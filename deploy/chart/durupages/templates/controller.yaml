@@ -177,6 +177,10 @@ spec:
             - name: DURUPAGES_BUNDLE_CACHE_MAX_BYTES
               value: {{ . | quote }}
             {{- end }}
+            {{- if .Values.sharedPools }}
+            - name: DURUPAGES_SHARED_POOLS
+              value: {{ include "durupages.sharedPools.flag" . | quote }}
+            {{- end }}
             - name: DURUPAGES_PG_DSN
               valueFrom:
                 secretKeyRef:

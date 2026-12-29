@@ -11,8 +11,6 @@ package main
 
 import (
 	"context"
-	"crypto/ed25519"
-	"encoding/base64"
 	"fmt"
 	"log"
 	"log/slog"
@@ -106,20 +104,17 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
+	// A pod is born into one tenant, with its credentials in the environment, or
+	// joins a shared pool and gets them there.
 	tenantID := os.Getenv("DURUPAGES_TENANT_ID")
+	pool := os.Getenv("DURUPAGES_POOL")
 	podName := os.Getenv("DURUPAGES_POD_NAME")
 	controllerAddr := os.Getenv("DURUPAGES_CONTROLLER_ADDR")
 	hubAddr := os.Getenv("DURUPAGES_HUB_ADDR")
-	workerJWT := os.Getenv("DURUPAGES_WORKER_JWT")
-	leasePub := os.Getenv("DURUPAGES_LEASE_PUBKEY")
-	if tenantID == "" || podName == "" || controllerAddr == "" || hubAddr == "" || workerJWT == "" || leasePub == "" {
-		fatalf("durupages-worker-shim: DURUPAGES_TENANT_ID/POD_NAME/CONTROLLER_ADDR/HUB_ADDR/WORKER_JWT/LEASE_PUBKEY are required")
+	if podName == "" || controllerAddr == "" || hubAddr == "" || (tenantID == "") == (pool == "") {
+		fatalf("durupages-worker-shim: DURUPAGES_POD_NAME/CONTROLLER_ADDR/HUB_ADDR and one of DURUPAGES_TENANT_ID and DURUPAGES_POOL are required")
 	}
-	// The controller encodes the key with raw (unpadded) std encoding.
-	pubRaw, err := base64.RawStdEncoding.DecodeString(leasePub)
-	if err != nil || len(pubRaw) != ed25519.PublicKeySize {
-		fatalf("durupages-worker-shim: invalid DURUPAGES_LEASE_PUBKEY: %v", err)
-	}
+	keepFromWorkerd()
 
 	// Transport security, if any, is decided here rather than inside pkg/shim:
 	// the shim library takes ready-made *tls.Config values so that reading the
@@ -138,6 +133,11 @@ func main() {
 		fatalf("durupages-worker-shim: hub log TLS: %v", err)
 	}
 	logTLSStatus(controllerTLS, hubTLS, hubLogTLS)
+
+	member, err := membership(ctx, pool, controllerAddr, controllerTLS)
+	if err != nil {
+		fatalf("durupages-worker-shim: %v", err)
+	}
 
 	bundleDir := envOr("DURUPAGES_BUNDLE_DIR", "/bundles")
 	workDir := envOr("DURUPAGES_RUNTIME_WORKDIR", bundleDir+"/.runtime")
@@ -162,11 +162,15 @@ func main() {
 
 	opts := shim.Options{
 		TenantID:       tenantID,
+		Pool:           pool,
+		MaxTenants:     int(envInt64("DURUPAGES_MAX_TENANTS", 20)),
+		TenantIdle:     envDuration("DURUPAGES_TENANT_IDLE", 10*time.Minute),
+		DrainTimeout:   envDuration("DURUPAGES_DRAIN_TIMEOUT", time.Minute),
 		PodName:        podName,
 		ControllerAddr: controllerAddr,
 		HubAddr:        hubAddr,
-		WorkerJWT:      workerJWT,
-		LeasePubKey:    ed25519.PublicKey(pubRaw),
+		WorkerJWT:      member.WorkerJWT,
+		LeasePubKey:    member.LeasePubKey,
 		Runtime:        rt,
 		// workerd assigns a thread per connection. On a reused one, a request
 		// would wait behind whatever keeps that thread busy.
@@ -206,6 +210,9 @@ func main() {
 		opts.LogClient = api.NewLogServiceClient(conn)
 	}
 
+	if pool == "" {
+		opts.MaxTenants, opts.TenantIdle = 0, 0 // the controller removes the whole pod
+	}
 	s, err := shim.New(opts)
 	if err != nil {
 		fatalf("durupages-worker-shim: %v", err)

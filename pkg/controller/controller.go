@@ -23,7 +23,9 @@ import (
 	"context"
 	"crypto/ed25519"
 	"errors"
+	"fmt"
 	"log/slog"
+	"strings"
 	"sync"
 	"time"
 
@@ -119,6 +121,11 @@ type Options struct {
 	RequestCPULimit string
 	WorkerdThreads  string
 
+	// SharedPools are the pools a tenant can be put in with TenantConfig.Pool.
+	// PodAuth, which is required with them, identifies the pods that join.
+	SharedPools []SharedPool
+	PodAuth     PodAuthenticator
+
 	// ScaleDownInterval is the scale-down / reconcile loop period (default 30s).
 	ScaleDownInterval time.Duration
 	// HeartbeatInterval is advertised to shims and drives the reconcile adoption
@@ -153,7 +160,7 @@ type Controller struct {
 	pub  ed25519.PublicKey
 	now  func() time.Time
 
-	// ctx/cancel bound the lifetime of per-tenant dispatcher goroutines. New
+	// ctx/cancel bound the lifetime of per-pool dispatcher goroutines. New
 	// creates them; Run cancels on return.
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -163,8 +170,10 @@ type Controller struct {
 	// the new bundle.
 	workerCA *caFileCache
 
-	mu      sync.Mutex
-	tenants map[string]*tenant
+	shared map[string]SharedPool // by name
+
+	mu    sync.Mutex
+	pools map[string]*pool
 
 	leaseMu sync.Mutex
 	leases  map[string]*leaseRec
@@ -180,6 +189,7 @@ type Controller struct {
 // leaseRec tracks a granted lease for ReleaseSlot and the deadline watchdog.
 type leaseRec struct {
 	id       string
+	poolID   string
 	tenantID string
 	podName  string
 	deadline time.Time
@@ -225,6 +235,23 @@ func New(opts Options) (*Controller, error) {
 	setDurDefault(&opts.LeaseGrace, 10*time.Second)
 	setDurDefault(&opts.DrainGrace, d.RequestTimeout)
 
+	shared := make(map[string]SharedPool, len(opts.SharedPools))
+	for _, sp := range opts.SharedPools {
+		if sp.Name == "" || sp.ServiceAccount == "" {
+			return nil, errors.New("controller: a shared pool needs a name and a service account")
+		}
+		if sp.MaxRequestsPerTenant < 0 {
+			return nil, fmt.Errorf("controller: shared pool %q: negative MaxRequestsPerTenant", sp.Name)
+		}
+		if _, dup := shared[sp.Name]; dup {
+			return nil, fmt.Errorf("controller: shared pool %q is defined twice", sp.Name)
+		}
+		shared[sp.Name] = sp
+	}
+	if len(shared) > 0 && opts.PodAuth == nil {
+		return nil, errors.New("controller: SharedPools need PodAuth")
+	}
+
 	pub, ok := opts.SigningKey.Public().(ed25519.PublicKey)
 	if !ok {
 		return nil, errors.New("controller: signing key has no ed25519 public half")
@@ -264,7 +291,8 @@ func New(opts Options) (*Controller, error) {
 		workerCA: workerCA,
 		ctx:      ctx,
 		cancel:   cancel,
-		tenants:  make(map[string]*tenant),
+		shared:   shared,
+		pools:    make(map[string]*pool),
 		leases:   make(map[string]*leaseRec),
 		waiters:  make(map[string]*waiter),
 	}
@@ -280,11 +308,14 @@ func (c *Controller) RegisterServices(s *grpc.Server) {
 
 // Run reconciles existing worker pods, then loops the scale-down / drift /
 // lease-watchdog checks every ScaleDownInterval until ctx is cancelled. On
-// return it stops all per-tenant dispatcher goroutines.
+// return it stops all per-pool dispatcher goroutines.
 func (c *Controller) Run(ctx context.Context) error {
 	defer c.cancel()
 
 	c.reconcile(ctx)
+	if len(c.shared) > 0 {
+		go c.runSharedPools(ctx)
+	}
 
 	ticker := time.NewTicker(c.opts.ScaleDownInterval)
 	defer ticker.Stop()
@@ -302,32 +333,42 @@ func (c *Controller) Run(ctx context.Context) error {
 // signatures. The hub is configured with the same key.
 func (c *Controller) PublicKey() ed25519.PublicKey { return c.pub }
 
-// getTenant returns the tenant state for id, creating it (and starting its
+// dedicatedPool is the ID of the pool that serves only tenantID. It is the bare
+// tenant ID, which custom Queue implementations have always been given.
+func dedicatedPool(tenantID string) string { return tenantID }
+
+// getPool returns the pool with the given ID, creating it (and starting its
 // dispatcher goroutine) on first use.
-func (c *Controller) getTenant(id string) *tenant {
+func (c *Controller) getPool(id string) *pool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	t := c.tenants[id]
-	if t == nil {
-		t = &tenant{
+	pl := c.pools[id]
+	if pl == nil {
+		pl = &pool{
 			id:        id,
 			c:         c,
 			pods:      make(map[string]*pod),
 			slotFreed: make(chan struct{}, 1),
 		}
-		c.tenants[id] = t
-		go t.dispatch()
+		if strings.HasPrefix(id, sharedPoolPrefix) {
+			pl.shared = true
+			pl.shares = make(map[string]share)
+		} else {
+			pl.tenantID = id
+		}
+		c.pools[id] = pl
+		go pl.dispatch()
 	}
-	return t
+	return pl
 }
 
-// snapshotTenants returns the current set of tenants.
-func (c *Controller) snapshotTenants() []*tenant {
+// snapshotPools returns the current set of pools.
+func (c *Controller) snapshotPools() []*pool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	out := make([]*tenant, 0, len(c.tenants))
-	for _, t := range c.tenants {
-		out = append(out, t)
+	out := make([]*pool, 0, len(c.pools))
+	for _, pl := range c.pools {
+		out = append(out, pl)
 	}
 	return out
 }

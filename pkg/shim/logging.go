@@ -43,6 +43,12 @@ const (
 	logMsgLoaded       = "shim: bundle loaded"
 	logMsgAssetsFailed = "shim: assets request failed"
 	logMsgTailRejected = "shim: tail collector request rejected"
+
+	logMsgLeaving        = "shim: leaving the pool"
+	logMsgLeftEarly      = "shim: leaving the pool without a clean drain"
+	logMsgTenantStopped  = "shim: idle tenant stopped"
+	logMsgTenantBusy     = "shim: requests waiting for the CPU"
+	logMsgTooManyTenants = "shim: more tenants running than allowed, all of them busy"
 )
 
 // log returns the logger to use: the one configured on Options, or the process
@@ -124,4 +130,17 @@ func withRequestID(ctx context.Context, requestID string) context.Context {
 func requestIDFromContext(ctx context.Context) string {
 	id, _ := ctx.Value(requestIDKey{}).(string)
 	return id
+}
+
+type leaseKey struct{}
+
+// withLease returns ctx carrying the signed lease of the request, which pods of a
+// shared pool pass on to get the page.
+func withLease(ctx context.Context, lease string) context.Context {
+	return context.WithValue(ctx, leaseKey{}, lease)
+}
+
+func leaseFromContext(ctx context.Context) string {
+	lease, _ := ctx.Value(leaseKey{}).(string)
+	return lease
 }

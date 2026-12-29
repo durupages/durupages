@@ -1845,3 +1845,12 @@ func derefSecrets(in map[string]*string) map[string]string {
 	}
 	return out
 }
+
+func TestTenantSetPool(t *testing.T) {
+	api := newTestAPI(t)
+	// The API knows no pools here, and says so.
+	if res := api.run(t, "--tenant", "acme", "tenant", "set", "--pool", "free"); res.code == 0 || !strings.Contains(res.stderr, `no shared pool "free"`) {
+		t.Fatalf("exit %d: %s", res.code, res.stderr)
+	}
+	api.mustRun(t, "--tenant", "acme", "tenant", "set", "--pool", "")
+}

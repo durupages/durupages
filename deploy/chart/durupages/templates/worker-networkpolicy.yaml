@@ -15,8 +15,11 @@ metadata:
     {{- include "durupages.componentLabels" (dict "root" . "component" "worker") | nindent 4 }}
 spec:
   podSelector:
-    matchLabels:
-      app.kubernetes.io/name: durupages-worker
+    # Tenants' own worker pods and those of shared pools.
+    matchExpressions:
+      - key: app.kubernetes.io/name
+        operator: In
+        values: ["durupages-worker", "durupages-worker-pool"]
   policyTypes:
     - Ingress
     - Egress
