@@ -228,14 +228,23 @@ func (c *Controller) streamEnded(pl *pool, name string, session int) {
 		pl.mu.Unlock()
 		return // it has registered again since
 	}
-	left := p.phase == phaseDraining
-	if !left {
-		p.phase = phaseCreating // not ready; forgotten if it stays silent
+	left := p.phase == phaseDraining || p.leaving
+	if pl.shared || left {
+		if !left {
+			p.phase = phaseCreating // not ready; forgotten if it stays silent
+		}
+		pl.mu.Unlock()
+		if left {
+			c.forgetPod(pl, name)
+			c.refill(pl)
+		}
+		return
 	}
+	p.phase = phaseCreating
+	p.lostAt = c.now()
+	p.adoptDeadline = c.now().Add(c.adoptWindow())
 	pl.mu.Unlock()
-	if left {
-		c.forgetPod(pl, name)
-	}
+	go c.watchLost(pl, name, session)
 }
 
 // forgetSilentPods drops the pods of a shared pool that no longer send

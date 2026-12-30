@@ -27,7 +27,7 @@ func TestLeaseSeparatesTenantFromPool(t *testing.T) {
 		t.Fatal("no slot reserved")
 	}
 
-	lease, err := e.c.buildLease(pl, p, "acme", "blog")
+	lease, err := e.c.buildLease(pl, p, "acme", "blog", false)
 	if err != nil {
 		t.Fatal(err)
 	}

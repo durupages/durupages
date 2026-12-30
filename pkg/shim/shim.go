@@ -34,6 +34,7 @@ import (
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 
+	"github.com/durupages/durupages/internal/rpc"
 	"github.com/durupages/durupages/pkg/api"
 	"github.com/durupages/durupages/pkg/runtime"
 )
@@ -64,8 +65,8 @@ type Options struct {
 	// for pods of a shared pool.
 	MaxTenants int
 	TenantIdle time.Duration
-	// DrainTimeout is how long a pod of a shared pool goes on serving after Run's
-	// ctx ended (default 60s). It has to be shorter than the pod's termination
+	// DrainTimeout is how long the pod goes on serving after Run's ctx ended, at
+	// most (default 60s). It has to be shorter than the pod's termination
 	// grace period.
 	DrainTimeout time.Duration
 
@@ -186,7 +187,7 @@ type Shim struct {
 
 	heartbeatNow chan struct{} // see beatNow
 
-	// For pods of a shared pool; see leave.
+	// See leave.
 	registered atomic.Bool
 	leaving    atomic.Bool
 	leaveSeen  chan struct{} // closed when the controller knows
@@ -299,14 +300,10 @@ func (s *Shim) HealthAddr() string { return s.healthLn.Addr().String() }
 // or the shim self-terminates after a sustained heartbeat outage. It always
 // tears the servers and the current runtime instance down before returning.
 //
-// A pod of a shared pool goes on serving for a while after ctx is cancelled; see
-// leave.
+// The pod goes on serving for a while after ctx is cancelled; see leave.
 func (s *Shim) Run(ctx context.Context) error {
 	stop := ctx.Done()
-	if s.opts.Pool != "" {
-		ctx = context.WithoutCancel(ctx)
-	}
-	ctx, cancel := context.WithCancel(ctx)
+	ctx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	s.cancel = cancel
 	defer cancel()
 
@@ -352,9 +349,7 @@ func (s *Shim) Run(ctx context.Context) error {
 	select {
 	case <-ctx.Done():
 	case <-stop:
-		if s.opts.Pool != "" {
-			s.leave()
-		}
+		s.leave()
 		cancel()
 	}
 
@@ -448,7 +443,7 @@ func (s *Shim) workerClient() (api.WorkerServiceClient, func() error, error) {
 	if s.opts.ControllerTLS != nil {
 		creds = credentials.NewTLS(s.opts.ControllerTLS)
 	}
-	conn, err := grpc.NewClient(s.opts.ControllerAddr, grpc.WithTransportCredentials(creds))
+	conn, err := grpc.NewClient(s.opts.ControllerAddr, append(rpc.DialOptions(), grpc.WithTransportCredentials(creds))...)
 	if err != nil {
 		return nil, nil, err
 	}

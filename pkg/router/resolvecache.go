@@ -26,15 +26,28 @@ func newResolveCache() *resolveCache {
 	return &resolveCache{m: make(map[string]resolveEntry)}
 }
 
-// get returns the cached page for host if present and not expired at now.
-func (c *resolveCache) get(host string, now time.Time) (*api.PageInfo, bool) {
+// get returns the cached page for host, or nil. fresh tells whether it is not
+// expired at now. An expired one is good while the controller cannot be asked, for
+// staleResolve.
+func (c *resolveCache) get(host string, now time.Time) (page *api.PageInfo, fresh bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	e, ok := c.m[host]
-	if !ok || !now.Before(e.expires) {
+	if !ok {
 		return nil, false
 	}
-	return e.page, true
+	if !now.Before(e.expires.Add(staleResolve)) {
+		delete(c.m, host)
+		return nil, false
+	}
+	return e.page, now.Before(e.expires)
+}
+
+// remove forgets host.
+func (c *resolveCache) remove(host string) {
+	c.mu.Lock()
+	delete(c.m, host)
+	c.mu.Unlock()
 }
 
 // put stores page for host until expires.

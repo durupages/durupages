@@ -287,47 +287,101 @@ for step in "/api/wait 12 2" "/api/burn 4 3"; do
   fi
 done
 
-# Replace every pod while requests keep coming.
-statuses="$(mktemp)"
-(while [[ -e "${statuses}" && ! -e "${statuses}.stop" ]]; do
-  for t in shared-a shared-b; do
-    curl -s --max-time 30 -o /dev/null -w '%{http_code}\n' -H "Host: ${t}.${PAGES_DOMAIN}" "${ROUTER_URL}/api/hello" >> "${statuses}"
+# Requests that keep coming while something is done to the stack. Each page gets one
+# after the other.
+traffic_start() { # page...
+  local t
+  TRAFFIC="$(mktemp -d)"; TRAFFIC_PIDS=()
+  for t in "$@"; do
+    (while [[ ! -e "${TRAFFIC}/stop" ]]; do
+      curl -s --max-time 60 -o /dev/null -w '%{http_code} %{time_total}\n' -H "Host: ${t}.${PAGES_DOMAIN}" "${ROUTER_URL}/api/hello" >> "${TRAFFIC}/${t}"
+      sleep 0.05
+    done) & TRAFFIC_PIDS+=($!)
   done
-done) & traffic=$!
+}
+traffic_stop() { # what happened, slowest answer allowed in seconds
+  local total failed slowest
+  touch "${TRAFFIC}/stop"; wait "${TRAFFIC_PIDS[@]}"; rm "${TRAFFIC}/stop"
+  total="$(cat "${TRAFFIC}"/* | wc -l)"
+  failed="$(cat "${TRAFFIC}"/* | grep -vc '^200 ')"
+  slowest="$(cat "${TRAFFIC}"/* | cut -d' ' -f2 | sort -g | tail -1)"
+  if [[ "${total}" -gt 50 && "${failed}" == "0" ]] && awk "BEGIN{exit !(${slowest} < $2)}"; then
+    c_pass "$1: ${total} requests, none failed, the slowest took ${slowest}s"
+  else
+    c_fail "$1: ${failed} of ${total} requests failed, the slowest took ${slowest}s ($(cut -d' ' -f1 "${TRAFFIC}"/* | sort | uniq -c | tr '\n' ' '))"
+    dump_diagnostics
+  fi
+}
+
+traffic_start shared-a shared-b
 before="$(k3s_kubectl get pods -n "${WORKER_NS}" -l "${POOL_LABEL}" -o name | sort)"
 k3s_kubectl rollout restart -n "${WORKER_NS}" deployment/e2e-durupages-pool-free >/dev/null
 k3s_kubectl rollout status -n "${WORKER_NS}" deployment/e2e-durupages-pool-free --timeout=120s >/dev/null || c_fail "rollout did not finish"
 for p in ${before}; do k3s_kubectl wait -n "${WORKER_NS}" --for=delete "${p}" --timeout=90s >/dev/null 2>&1; done
-sleep 1; touch "${statuses}.stop"; wait "${traffic}"
-total="$(wc -l < "${statuses}")"; failed="$(grep -vc '^200$' "${statuses}")"
-if [[ "${total}" -gt 50 && "${failed}" == "0" ]]; then
-  c_pass "all pods replaced under traffic: ${total} requests, none failed"
-else
-  c_fail "replacing the pods: ${failed} of ${total} requests failed ($(grep -v '^200$' "${statuses}" | sort | uniq -c | tr '\n' ' '))"
-  dump_diagnostics
-fi
+sleep 1
+traffic_stop "all pods of the pool replaced" 10
 
 # ---------------------------------------------------------------------------
-# Scenario 7 (TLS runs only): prove the traffic between components was actually
+# Scenario 7: sites go on while parts of the platform are gone.
+# ---------------------------------------------------------------------------
+scenario "7. Controller and worker pods disappear"
+
+app_pod() { k3s_kubectl get pods -n "${WORKER_NS}" -l durupages.io/tenant-id=acme --field-selector=status.phase=Running -o jsonpath='{.items[*].metadata.name}'; }
+
+curl_get "static.${PAGES_DOMAIN}" "/"
+curl_get_worker "app.${PAGES_DOMAIN}" "/api/hello"
+pod="$(app_pod)"
+traffic_start app shared-a
+sleep 1
+stopping=${SECONDS}
+docker stop -t 30 durupages-controller >/dev/null
+stopping=$((SECONDS - stopping))
+sleep 14 # longer than routers cache a host
+curl_get "static.${PAGES_DOMAIN}" "/"
+if [[ "${CODE}" == "200" ]]; then c_pass "static page without a controller (${TIME}s)"; else c_fail "static page without a controller -> ${CODE}"; fi
+docker start durupages-controller >/dev/null
+sleep 6
+traffic_stop "controller gone for 14s" 5
+if ((stopping <= 5)); then c_pass "the controller stopped within ${stopping}s"; else c_fail "the controller took ${stopping}s to stop"; fi
+if [[ "$(app_pod)" == "${pod}" ]]; then c_pass "the controller found its worker pod again"; else c_fail "worker pod before: ${pod}, after: $(app_pod)"; fi
+
+traffic_start app
+sleep 1
+k3s_kubectl delete pod -n "${WORKER_NS}" "${pod}" --wait=false >/dev/null
+k3s_kubectl wait -n "${WORKER_NS}" --for=delete "pod/${pod}" --timeout=90s >/dev/null 2>&1
+sleep 1
+traffic_stop "worker pod deleted" 5
+
+pod="$(app_pod)"
+traffic_start app
+sleep 1
+k3s_kubectl delete pod -n "${WORKER_NS}" "${pod}" --force --grace-period=0 >/dev/null 2>&1
+sleep 12
+traffic_stop "worker pod killed" 12
+
+# ---------------------------------------------------------------------------
+# Scenario 8 (TLS runs only): prove the traffic between components was actually
 # encrypted. Without this the TLS run could pass while silently falling back to
 # plaintext, which is precisely the failure mode it exists to catch.
 # ---------------------------------------------------------------------------
 if [[ "${E2E_TLS}" == "1" ]]; then
-  scenario "7. TLS actually in use between components"
+  scenario "8. TLS actually in use between components"
 
-  if docker logs durupages-hub 2>&1 | grep -qE '"msg":"bundle HTTP listening".*"tls":true'; then
+  # Not grep -q: it stops reading at the first match, which makes docker logs, and
+  # with pipefail the whole pipe, fail when the log is long.
+  if docker logs durupages-hub 2>&1 | grep -E '"msg":"bundle HTTP listening".*"tls":true' >/dev/null; then
     c_pass "hub bundle listener served TLS"
   else
     c_fail "hub bundle listener did not report TLS: $(docker logs durupages-hub 2>&1 | grep -m1 'bundle HTTP listening')"
   fi
 
-  if docker logs durupages-hub 2>&1 | grep -qE '"msg":"log ingest gRPC listening".*"tls":true'; then
+  if docker logs durupages-hub 2>&1 | grep -E '"msg":"log ingest gRPC listening".*"tls":true' >/dev/null; then
     c_pass "hub log ingest listener served TLS"
   else
     c_fail "hub log ingest listener did not report TLS"
   fi
 
-  if docker logs durupages-controller 2>&1 | grep -q "tls=true"; then
+  if docker logs durupages-controller 2>&1 | grep "tls=true" >/dev/null; then
     c_pass "controller gRPC served TLS"
   else
     c_fail "controller did not report TLS: $(docker logs durupages-controller 2>&1 | grep -m1 'controller listening')"

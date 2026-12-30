@@ -55,6 +55,16 @@ message Lease {
   string request_id = 6;
   // signature authenticates the lease towards the worker shim.
   string signature = 7;
+  // reuse_ms is for how long the router may keep the slot and use it for further
+  // requests of the page, one at a time, instead of releasing it after the first
+  // (0 = it may not). It releases a slot that was idle for idle_ms.
+  int64 reuse_ms = 8;
+  int64 idle_ms = 9;
+  // standby_ms is for how long the router may still use the lease while the
+  // controller cannot be reached, then without a slot (0 = it may not).
+  //
+  // Requests after the first carry a request ID that the router chooses.
+  int64 standby_ms = 10;
 }
 
 message AcquireSlotEvent {
@@ -71,6 +81,8 @@ message AcquireSlotEvent {
 
 message ReleaseSlotRequest {
   string lease_id = 1;
+  // unreachable tells that the router could not connect to the lease's endpoint.
+  bool unreachable = 2;
 }
 
 message ReleaseSlotResponse {}
@@ -137,6 +149,8 @@ message RegisterRequest {
   string pod_name = 2;
   // endpoint the shim serves requests on (host:port).
   string endpoint = 3;
+  // reusable_leases tells that the shim accepts a lease more than once.
+  bool reusable_leases = 4;
 }
 
 message RegisterResponse {
@@ -158,6 +172,9 @@ message HeartbeatRequest {
   // busy_tenants are those whose requests wait for the CPU behind each other.
   // The controller gives further ones to other pods, as far as it can.
   repeated string busy_tenants = 4;
+  // leaving goes with the state "draining": the pod was told to stop, but serves
+  // until its requests have moved to other pods.
+  bool leaving = 5;
 }
 
 message HeartbeatResponse {

@@ -229,7 +229,7 @@ worker:
   #    own version, <workerd release>-duru<revision>, not the chart's.
   image:
     repository: ghcr.io/durupages/durupages-worker
-    tag: "v1.20261225.1-duru1"
+    tag: "v1.20261225.1-duru2"
     # -- Pin an exact image by digest ("sha256:..."). Takes precedence
     #    over tag, which is a moving pointer the registry can repoint.
     digest: ""
@@ -237,6 +237,11 @@ worker:
   cpuLimit: "1"
   # -- Default per-tenant worker pod memory limit.
   memLimit: "512Mi"
+  # -- What the scheduler reserves for a worker pod, e.g. "100m" and "128Mi" (empty
+  #    = as much as the limit). Less lets more pods fit on a node, but they may then
+  #    have to share the CPU, and run out of memory together.
+  cpuRequest: ""
+  memRequest: ""
   # -- Memory cap of each page in MiB, up to 3584 (empty = none). A page that
   #    exceeds it fails its requests and starts over; without a cap it can take
   #    down the whole worker pod. Set it below memLimit.

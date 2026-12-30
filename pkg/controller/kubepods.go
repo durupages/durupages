@@ -49,6 +49,11 @@ type KubePodsOptions struct {
 	// DefaultCPULimit / DefaultMemLimit apply when a PodSpec omits its own.
 	DefaultCPULimit string
 	DefaultMemLimit string
+	// CPURequest / MemRequest are what the scheduler reserves for a pod. Empty
+	// means as much as the limit, which is what Kubernetes makes of it. A request
+	// above a tenant's own limit is lowered to it.
+	CPURequest string
+	MemRequest string
 	// CommonPodOverrides is cluster-wide worker pod configuration -- node
 	// selector, tolerations, affinity, DNS, priority, plus metadata -- applied
 	// to every worker pod regardless of tenant (see LoadWorkerPodOverridesFile).
@@ -79,6 +84,14 @@ func NewKubePods(opts KubePodsOptions) (*kubePods, error) {
 	}
 	if err := validateWorkerPodOverrides(opts.CommonPodOverrides); err != nil {
 		return nil, err
+	}
+	for _, q := range []string{opts.CPURequest, opts.MemRequest} {
+		if q == "" {
+			continue
+		}
+		if _, err := resource.ParseQuantity(q); err != nil {
+			return nil, fmt.Errorf("controller: invalid resource request %q: %w", q, err)
+		}
 	}
 	return &kubePods{opts: opts}, nil
 }
@@ -179,6 +192,11 @@ func (k *kubePods) Create(ctx context.Context, spec PodSpec) error {
 		},
 	}
 
+	if spec.TerminationGrace > 0 {
+		seconds := int64(spec.TerminationGrace.Seconds())
+		pod.Spec.TerminationGracePeriodSeconds = &seconds
+	}
+
 	_, err = k.opts.Client.CoreV1().Pods(k.opts.Namespace).Create(ctx, pod, metav1.CreateOptions{})
 	return err
 }
@@ -210,13 +228,14 @@ func (k *kubePods) List(ctx context.Context) ([]ExistingPod, error) {
 			Labels:   p.Labels,
 			// Worker pods run with RestartPolicyNever, so PodFailed is terminal:
 			// the container exited non-zero and Kubernetes will not retry it.
-			Failed: p.Status.Phase == corev1.PodFailed,
+			Failed:   p.Status.Phase == corev1.PodFailed,
+			Deleting: p.DeletionTimestamp != nil,
 		})
 	}
 	return out, nil
 }
 
-// resourceRequirements builds container resource limits from the spec, falling
+// resourceRequirements builds container resource limits and requests from the spec, falling
 // back to the manager defaults.
 func (k *kubePods) resourceRequirements(spec PodSpec) (corev1.ResourceRequirements, error) {
 	cpu := spec.CPULimit
@@ -242,10 +261,27 @@ func (k *kubePods) resourceRequirements(spec PodSpec) (corev1.ResourceRequiremen
 		}
 		limits[corev1.ResourceMemory] = q
 	}
-	if len(limits) == 0 {
-		return corev1.ResourceRequirements{}, nil
+	requests := corev1.ResourceList{}
+	for name, want := range map[corev1.ResourceName]string{
+		corev1.ResourceCPU: k.opts.CPURequest, corev1.ResourceMemory: k.opts.MemRequest,
+	} {
+		if want == "" {
+			continue
+		}
+		q := resource.MustParse(want) // checked by NewKubePods
+		if limit, ok := limits[name]; ok && q.Cmp(limit) > 0 {
+			q = limit
+		}
+		requests[name] = q
 	}
-	return corev1.ResourceRequirements{Limits: limits}, nil
+	var out corev1.ResourceRequirements
+	if len(limits) > 0 {
+		out.Limits = limits
+	}
+	if len(requests) > 0 {
+		out.Requests = requests
+	}
+	return out, nil
 }
 
 // validateNoSystemKeys rejects tenant metadata that collides with reserved

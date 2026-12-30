@@ -22,6 +22,7 @@ import (
 
 	"google.golang.org/grpc"
 
+	"github.com/durupages/durupages/internal/rpc"
 	"github.com/durupages/durupages/internal/version"
 	"github.com/durupages/durupages/pkg/api"
 	"github.com/durupages/durupages/pkg/router"
@@ -170,7 +171,7 @@ func main() {
 	}
 	tlsf.logTLSStatus(controllerTLS, hubLogTLS)
 
-	conn, err := grpc.NewClient(*controllerAddr, grpc.WithTransportCredentials(grpcCreds(controllerTLS)))
+	conn, err := grpc.NewClient(*controllerAddr, append(rpc.DialOptions(), grpc.WithTransportCredentials(grpcCreds(controllerTLS)))...)
 	if err != nil {
 		fatalf("durupages-router: controller dial: %v", err)
 	}
@@ -206,10 +207,13 @@ func main() {
 	defer r.Close()
 
 	srv := &http.Server{Addr: *listen, Handler: r}
+	finished := make(chan struct{})
 	go func() {
+		defer close(finished)
 		<-ctx.Done()
 		log.Printf("shutting down")
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		// Less than the 30s that Kubernetes gives a pod.
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 		defer cancel()
 		_ = srv.Shutdown(shutdownCtx)
 	}()
@@ -217,6 +221,7 @@ func main() {
 	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		fatalf("durupages-router: %v", err)
 	}
+	<-finished // ListenAndServe returns before the requests in flight are done
 }
 
 // fatalf reports a startup failure and exits. It exists because log.Fatalf

@@ -6,6 +6,7 @@ package controller
 import (
 	"context"
 	"log/slog"
+	"time"
 )
 
 // reconcile is run once at startup (ARCHITECTURE 6.5). It lists live worker
@@ -16,8 +17,6 @@ import (
 // leaving orphan workers, and keeps adopting pods a previous controller created.
 func (c *Controller) reconcile(ctx context.Context) {
 	c.seededAt = c.now()
-	adoptWindow := 2 * c.opts.HeartbeatInterval
-
 	existing, err := c.opts.Pods.List(ctx)
 	if err != nil {
 		return
@@ -27,6 +26,9 @@ func (c *Controller) reconcile(ctx context.Context) {
 			// No tenant label: cannot own it safely — delete as an orphan.
 			_ = c.opts.Pods.Delete(ctx, ep.Name)
 			continue
+		}
+		if ep.Deleting {
+			continue // if it still serves, it registers by itself
 		}
 		if ep.Failed {
 			// Already dead (RestartPolicyNever, non-zero exit) and never
@@ -49,11 +51,19 @@ func (c *Controller) reconcile(ctx context.Context) {
 				loaded:        map[string]string{},
 				seeded:        true,
 				createdAt:     c.now(),
-				adoptDeadline: c.now().Add(adoptWindow),
+				adoptDeadline: c.now().Add(c.adoptWindow()),
+				// It has that long to come back, but holds its place only for
+				// lostGrace: its node may be gone.
+				lostAt: c.now(),
 			}
 		}
 		pl.mu.Unlock()
 	}
+	time.AfterFunc(lostGrace, func() {
+		for _, pl := range c.snapshotPools() {
+			c.refill(pl)
+		}
+	})
 }
 
 // scaleDownOnce performs one periodic maintenance pass:
@@ -145,7 +155,7 @@ func (c *Controller) scaleDownOnce(ctx context.Context) {
 	// Drift: unknown pods with our label that we don't track are orphans.
 	// Right after startup, give reconcile-seeded pods their adoption window
 	// before treating anything as an orphan.
-	orphanGrace := c.now().Before(c.seededAt.Add(2 * c.opts.HeartbeatInterval))
+	orphanGrace := c.now().Before(c.seededAt.Add(c.adoptWindow()))
 	for _, ep := range listed {
 		if _, known := knownNames[ep.Name]; known {
 			continue
@@ -202,6 +212,8 @@ func (c *Controller) leaseWatchdog() {
 
 	for _, d := range dead {
 		c.releaseLease(d.leaseID)
+	}
+	for _, d := range dead {
 		pl := c.getPool(d.poolID)
 		if pl.shared {
 			// The pod also serves others, and a request may take long for good
@@ -209,6 +221,12 @@ func (c *Controller) leaseWatchdog() {
 			continue
 		}
 		pl.mu.Lock()
+		if p := pl.pods[d.podName]; p != nil && !p.lastBeat.IsZero() && p.reported <= int64(p.inFlight) {
+			// The pod has no request beyond the other leases: the router that had
+			// this one is gone, or could not release it.
+			pl.mu.Unlock()
+			continue
+		}
 		if p := pl.pods[d.podName]; p != nil && p.phase != phaseDraining {
 			p.phase = phaseDraining
 			p.drainDeadline = now.Add(c.opts.DrainGrace)

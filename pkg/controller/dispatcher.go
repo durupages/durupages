@@ -31,7 +31,8 @@ import (
 type podPhase int
 
 const (
-	// phaseCreating: Create issued (or reconcile-seeded), not yet Registered.
+	// phaseCreating: Create issued (or reconcile-seeded), not yet Registered. Also
+	// a pod whose heartbeat stream ended, until it registers again.
 	phaseCreating podPhase = iota
 	// phaseReady: Registered and accepting leases.
 	phaseReady
@@ -60,6 +61,21 @@ type pod struct {
 	busy map[string]bool
 	// running is inFlight by tenant.
 	running map[string]int
+	// reported is the number of requests in flight as last reported by
+	// heartbeats. It is what tells a restarted controller, which knows nothing of
+	// the leases before, that a pod is in use.
+	reported int64
+	lastBeat time.Time // zero before the first heartbeat
+	// leaving marks a pod that was told to stop and still serves. It gets requests
+	// only while there is no other pod.
+	leaving bool
+	// reusable tells that the pod accepts a lease more than once.
+	reusable bool
+	// unreachable is until when the pod is avoided because a router could not
+	// connect to it.
+	unreachable time.Time
+	// lostAt is when the heartbeat stream of a tenant's own pod ended.
+	lostAt time.Time
 	// lastSeen is when the pod last registered or sent a heartbeat.
 	lastSeen time.Time
 	// registrations counts how often the pod registered. It tells whether a
@@ -112,11 +128,13 @@ type waiter struct {
 	ctx      context.Context
 	tenantID string
 	pageID   string
-	maxPods  int // see tryReserve
+	maxPods  int  // see tryReserve
+	limited  bool // see buildLease
 
 	mu      sync.Mutex
 	settled bool
 	result  chan *api.Lease // buffered (1); nil when the request is turned away
+	err     error           // why, unless there is no room; set before result
 }
 
 // ---- signalling helpers -------------------------------------------------
@@ -145,11 +163,17 @@ func (pl *pool) signalSlot() {
 // where it is and never use the pods that were added because of it.
 func (pl *pool) tryReserve(tenantID, pageID string, maxPods int) (best *pod, full bool) {
 	limit := pl.c.opts.Defaults.MaxConcurrencyPerPod
+	// A pod that routers cannot connect to is better than none, but not if its
+	// replacement is on the way.
+	replaced := false
+	for _, p := range pl.pods {
+		replaced = replaced || !pl.shared && p.phase == phaseCreating && p.lostAt.IsZero()
+	}
 	onlyOwn := false
 	if maxPods > 0 {
 		n := 0
 		for _, p := range pl.pods {
-			if p.phase == phaseReady && p.running[tenantID] > 0 {
+			if p.phase == phaseReady && !p.leaving && p.running[tenantID] > 0 {
 				n++
 			}
 		}
@@ -160,7 +184,10 @@ func (pl *pool) tryReserve(tenantID, pageID string, maxPods int) (best *pod, ful
 		if p.phase != phaseReady || p.inFlight >= limit {
 			continue
 		}
-		if onlyOwn && p.running[tenantID] == 0 {
+		if replaced && pl.c.now().Before(p.unreachable) {
+			continue
+		}
+		if onlyOwn && (p.leaving || p.running[tenantID] == 0) {
 			full = true
 			continue
 		}
@@ -185,6 +212,10 @@ func (pl *pool) tryReserve(tenantID, pageID string, maxPods int) (best *pod, ful
 func (pl *pool) rank(p *pod, tenantID, pageID string) int {
 	_, loaded := p.loaded[pageID]
 	switch {
+	case pl.c.now().Before(p.unreachable):
+		return -3
+	case p.leaving:
+		return -2
 	case p.busy[tenantID]:
 		return -1
 	case p.inFlight >= pl.c.opts.Defaults.TargetConcurrencyPerPod:
@@ -264,12 +295,14 @@ func (pl *pool) dispatch() {
 		if p == nil {
 			continue // waiter timed out; it emits TIMEOUT on its own
 		}
-		lease, err := c.buildLease(pl, p, w.tenantID, item.PageID)
+		lease, err := c.buildLease(pl, p, w.tenantID, item.PageID, w.limited)
 		if err != nil {
 			pl.mu.Lock()
 			pl.releaseSlot(p, w.tenantID)
 			pl.mu.Unlock()
 			pl.signalSlot()
+			w.err = err
+			deliver(w, nil)
 			continue
 		}
 		if !deliver(w, lease) {
@@ -345,19 +378,42 @@ func (c *Controller) takeWaiter(id string) *waiter {
 //
 // The lease names the page's tenant, not the pool: it is what the worker checks
 // and what usage is billed to.
-func (c *Controller) buildLease(pl *pool, p *pod, tenantID, pageID string) (*api.Lease, error) {
+//
+// Normally the router may keep the slot for a while and use it for further
+// requests, so that only an increase of a page's concurrency has to come here. It
+// may not when the slot could be missing elsewhere: when the pod is half full, or
+// the tenant has a limit (limited).
+func (c *Controller) buildLease(pl *pool, p *pod, tenantID, pageID string, limited bool) (*api.Lease, error) {
 	deploymentID := ""
 	requestTimeout := c.opts.Defaults.RequestTimeout
-	if pg, err := c.opts.Provider.GetPage(c.ctx, pageID); err == nil {
-		deploymentID = pg.ActiveDeploymentID
-		if pg.Config.RequestTimeout > 0 {
-			requestTimeout = pg.Config.RequestTimeout
-		}
+	pg, err := c.opts.Provider.GetPage(c.ctx, pageID)
+	if err != nil {
+		// Not a lease without a deployment: routers would keep it for the time
+		// that the controller is gone.
+		return nil, providerError(err, "page not found")
+	}
+	deploymentID = pg.ActiveDeploymentID
+	if pg.Config.RequestTimeout > 0 {
+		requestTimeout = pg.Config.RequestTimeout
+	}
+
+	pl.mu.Lock()
+	reusable, podName, endpoint := p.reusable, p.name, p.endpoint
+	var reuse time.Duration
+	if reusable && !limited && !p.leaving && 2*p.inFlight <= c.opts.Defaults.MaxConcurrencyPerPod {
+		reuse = max(c.opts.LeaseReuse, 0)
+	}
+	pl.mu.Unlock()
+	validity := requestTimeout + c.opts.LeaseGrace
+	claimPod := ""
+	if reusable {
+		validity = max(validity+reuse, leaseStandby)
+		claimPod = podName
 	}
 
 	leaseID := randID()
 	requestID := randID()
-	deadline := c.now().Add(requestTimeout)
+	deadline := c.now().Add(reuse + requestTimeout)
 
 	sig, err := workerauth.IssueLease(c.opts.SigningKey, workerauth.LeaseClaims{
 		LeaseID:      leaseID,
@@ -366,9 +422,11 @@ func (c *Controller) buildLease(pl *pool, p *pod, tenantID, pageID string) (*api
 		DeploymentID: deploymentID,
 		RequestID:    requestID,
 		Pool:         pl.sharedName(),
-	}, requestTimeout+c.opts.LeaseGrace)
+		Pod:          claimPod,
+		Reusable:     reusable,
+	}, validity)
 	if err != nil {
-		return nil, err
+		return nil, status.Error(codes.Internal, "controller: lease signing failed")
 	}
 
 	c.leaseMu.Lock()
@@ -376,22 +434,33 @@ func (c *Controller) buildLease(pl *pool, p *pod, tenantID, pageID string) (*api
 		id:       leaseID,
 		poolID:   pl.id,
 		tenantID: tenantID,
-		podName:  p.name,
+		podName:  podName,
 		deadline: deadline,
 	}
 	c.leaseMu.Unlock()
 	pl.count(tenantID, 0, 1)
 
-	return &api.Lease{
+	lease := &api.Lease{
 		LeaseId:        leaseID,
-		Endpoint:       p.endpoint,
+		Endpoint:       endpoint,
 		PageId:         pageID,
 		DeploymentId:   deploymentID,
 		DeadlineUnixMs: deadline.UnixMilli(),
 		RequestId:      requestID,
 		Signature:      sig,
-	}, nil
+	}
+	if reuse > 0 {
+		lease.ReuseMs, lease.IdleMs = reuse.Milliseconds(), api.LeaseIdle.Milliseconds()
+	}
+	if reusable {
+		lease.StandbyMs = leaseStandby.Milliseconds()
+	}
+	return lease, nil
 }
+
+// leaseStandby is for how long routers go on without the controller. A worker pod
+// gives up a little later (pkg/shim).
+const leaseStandby = 10 * time.Minute
 
 // releaseLease marks a lease released and decrements the owning pod's in-flight
 // count. It is idempotent and treats an unknown lease as a no-op. Returns true
@@ -456,7 +525,10 @@ func (c *Controller) maybeScaleUp(pl *pool, tenantObj *provider.Tenant) {
 	}
 	effective := pl.readyCreatingCountLocked()
 	specs := make([]PodSpec, 0)
-	for effective < desired {
+	// Pods that are leaving or lost do not count, so that they are replaced before
+	// they are gone. The second condition is for a router that cannot connect to
+	// any pod: it must not make the controller create more and more of them.
+	for effective < desired && len(pl.pods) < 2*maxPods {
 		name := podName(pl.tenantID)
 		spec, err := c.buildPodSpec(tenantObj, pl.tenantID, name)
 		if err != nil {
@@ -496,6 +568,23 @@ func (c *Controller) maybeScaleUp(pl *pool, tenantObj *provider.Tenant) {
 	}
 }
 
+// refill creates the pods that waiting requests need after some were lost. They
+// had their scale judgment when they arrived.
+func (c *Controller) refill(pl *pool) {
+	if pl.shared || c.ctx.Err() != nil {
+		return
+	}
+	pl.mu.Lock()
+	waiting := pl.pendingPlacement
+	pl.mu.Unlock()
+	if n, _ := c.opts.Queue.Depth(c.ctx, pl.id); n > 0 {
+		waiting = true
+	}
+	if waiting {
+		c.maybeScaleUp(pl, c.tenantConfig(c.ctx, pl.tenantID))
+	}
+}
+
 // scaleStateLocked builds a TenantScaleState snapshot. The caller must hold
 // pl.mu.
 func (c *Controller) scaleStateLocked(pl *pool, tenantObj *provider.Tenant) scaler.TenantScaleState {
@@ -505,10 +594,14 @@ func (c *Controller) scaleStateLocked(pl *pool, tenantObj *provider.Tenant) scal
 	for _, p := range pl.pods {
 		switch p.phase {
 		case phaseReady:
-			inFlight += p.inFlight
+			n := max(p.inFlight, int(p.reported))
+			inFlight += n
+			if p.leaving {
+				continue
+			}
 			ready = append(ready, scaler.PodState{
 				Ref:         scaler.PodRef{Name: p.name},
-				InFlight:    p.inFlight,
+				InFlight:    n,
 				IdleSince:   p.idleSince,
 				LoadedPages: pageKeys(p.loaded),
 				Busy:        p.busy[pl.tenantID],
@@ -535,11 +628,16 @@ func (c *Controller) scaleStateLocked(pl *pool, tenantObj *provider.Tenant) scal
 }
 
 // readyCreatingCountLocked counts pods that count toward the pod ceiling
-// (ready + creating). The caller must hold pl.mu.
+// (ready + creating), without those that are leaving or probably gone. The caller
+// must hold pl.mu.
 func (pl *pool) readyCreatingCountLocked() int {
 	n := 0
+	now := pl.c.now()
 	for _, p := range pl.pods {
-		if p.phase == phaseReady || p.phase == phaseCreating {
+		switch {
+		case p.phase == phaseDraining, p.leaving, now.Before(p.unreachable):
+		case !p.lostAt.IsZero() && now.Sub(p.lostAt) >= lostGrace:
+		default:
 			n++
 		}
 	}
@@ -559,6 +657,7 @@ func (c *Controller) buildPodSpec(tenantObj *provider.Tenant, tenantID, name str
 		"DURUPAGES_HUB_ADDR":        c.opts.HubAddr,
 		"DURUPAGES_WORKER_JWT":      jwt,
 		"DURUPAGES_LEASE_PUBKEY":    base64.RawStdEncoding.EncodeToString(c.pub),
+		"DURUPAGES_DRAIN_TIMEOUT":   c.opts.DrainGrace.String(),
 	}
 	if c.opts.HubLogAddr != "" {
 		env["DURUPAGES_HUB_LOG_ADDR"] = c.opts.HubLogAddr
@@ -589,7 +688,7 @@ func (c *Controller) buildPodSpec(tenantObj *provider.Tenant, tenantID, name str
 		return PodSpec{}, err
 	}
 
-	spec := PodSpec{Name: name, TenantID: tenantID, Env: env}
+	spec := PodSpec{Name: name, TenantID: tenantID, Env: env, TerminationGrace: c.opts.DrainGrace + 15*time.Second}
 	if tenantObj != nil {
 		spec.Labels = tenantObj.Config.PodLabels
 		spec.Annotations = tenantObj.Config.PodAnnotations
@@ -612,7 +711,7 @@ var _ api.RouterServiceServer = (*routerServer)(nil)
 func (s *routerServer) ResolvePage(ctx context.Context, req *api.ResolvePageRequest) (*api.ResolvePageResponse, error) {
 	pg, err := s.c.opts.Provider.ResolvePage(ctx, req.GetHost())
 	if err != nil {
-		return nil, status.Error(codes.NotFound, "controller: host not found")
+		return nil, providerError(err, "host not found")
 	}
 	return &api.ResolvePageResponse{
 		Page: &api.PageInfo{
@@ -627,6 +726,16 @@ func (s *routerServer) ResolvePage(ctx context.Context, req *api.ResolvePageRequ
 
 const defaultResolveTTL = 10 * time.Second
 
+// providerError tells what is not there from what could not be looked up. Routers
+// go on with what they know in the second case.
+func providerError(err error, notFound string) error {
+	if errors.Is(err, provider.ErrNotFound) {
+		return status.Error(codes.NotFound, "controller: "+notFound)
+	}
+	slog.Error("controller: provider error", "err", err)
+	return status.Error(codes.Unavailable, "controller: provider error")
+}
+
 // AcquireSlot enqueues a request for a worker slot and streams QUEUED ->
 // GRANTED (or TIMEOUT).
 func (s *routerServer) AcquireSlot(req *api.AcquireSlotRequest, stream api.RouterService_AcquireSlotServer) error {
@@ -634,7 +743,7 @@ func (s *routerServer) AcquireSlot(req *api.AcquireSlotRequest, stream api.Route
 	pageID := req.GetPageId()
 	page, err := c.opts.Provider.GetPage(stream.Context(), pageID)
 	if err != nil {
-		return status.Error(codes.NotFound, "controller: page not found")
+		return providerError(err, "page not found")
 	}
 	tenantID := page.TenantID
 	pl, tenantObj, err := c.poolFor(stream.Context(), tenantID)
@@ -653,7 +762,8 @@ func (s *routerServer) AcquireSlot(req *api.AcquireSlotRequest, stream api.Route
 	ctx, cancel := context.WithTimeout(stream.Context(), qt)
 	defer cancel()
 
-	if !pl.enter(tenantID, pl.maxRequests(tenantObj)) {
+	limit := pl.maxRequests(tenantObj)
+	if !pl.enter(tenantID, limit) {
 		return stream.Send(timeoutEvent())
 	}
 	defer pl.count(tenantID, -1, 0)
@@ -678,13 +788,13 @@ func (s *routerServer) AcquireSlot(req *api.AcquireSlotRequest, stream api.Route
 		}
 		if p != nil {
 			pl.mu.Unlock()
-			lease, err := c.buildLease(pl, p, tenantID, pageID)
+			lease, err := c.buildLease(pl, p, tenantID, pageID, limit > 0)
 			if err != nil {
 				pl.mu.Lock()
 				pl.releaseSlot(p, tenantID)
 				pl.mu.Unlock()
 				pl.signalSlot()
-				return status.Error(codes.Internal, "controller: lease signing failed")
+				return err
 			}
 			return stream.Send(grantedEvent(lease))
 		}
@@ -692,7 +802,7 @@ func (s *routerServer) AcquireSlot(req *api.AcquireSlotRequest, stream api.Route
 	pl.mu.Unlock()
 
 	// Enqueue and wait for the dispatcher to pair us with a slot.
-	w := &waiter{ctx: ctx, tenantID: tenantID, pageID: pageID, maxPods: maxPods, result: make(chan *api.Lease, 1)}
+	w := &waiter{ctx: ctx, tenantID: tenantID, pageID: pageID, maxPods: maxPods, limited: limit > 0, result: make(chan *api.Lease, 1)}
 	item := queue.Item{
 		ID:         randID(),
 		PageID:     pageID,
@@ -709,21 +819,28 @@ func (s *routerServer) AcquireSlot(req *api.AcquireSlotRequest, stream api.Route
 		}
 		return status.Error(codes.Internal, "controller: enqueue failed")
 	}
-	if pos, perr := ticket.Position(ctx); perr == nil && pos >= 0 {
-		if err := stream.Send(queuedEvent(pos)); err != nil {
-			return err
+	// Always say so, even if the dispatcher has the item already (-1): a router
+	// takes silence for an outage.
+	pos, _ := ticket.Position(ctx)
+	if err := stream.Send(queuedEvent(max(pos, 0))); err != nil {
+		return err
+	}
+	outcome := func(lease *api.Lease) error {
+		if lease == nil && w.err != nil {
+			return w.err
 		}
+		return stream.Send(resultEvent(lease))
 	}
 
 	select {
 	case lease := <-w.result:
-		return stream.Send(resultEvent(lease))
+		return outcome(lease)
 	case <-ctx.Done():
 		w.mu.Lock()
 		if w.settled {
 			// The dispatcher delivered concurrently; honour the grant.
 			w.mu.Unlock()
-			return stream.Send(resultEvent(<-w.result))
+			return outcome(<-w.result)
 		}
 		w.settled = true
 		w.mu.Unlock()
@@ -734,6 +851,9 @@ func (s *routerServer) AcquireSlot(req *api.AcquireSlotRequest, stream api.Route
 // ReleaseSlot releases a lease's slot. Unknown or already-released leases are a
 // no-op (idempotent).
 func (s *routerServer) ReleaseSlot(ctx context.Context, req *api.ReleaseSlotRequest) (*api.ReleaseSlotResponse, error) {
+	if req.GetUnreachable() {
+		s.c.markUnreachable(req.GetLeaseId())
+	}
 	s.c.releaseLease(req.GetLeaseId())
 	return &api.ReleaseSlotResponse{}, nil
 }
@@ -776,6 +896,8 @@ func (s *workerServer) Register(ctx context.Context, req *api.RegisterRequest) (
 	if p.phase != phaseDraining {
 		p.phase = phaseReady
 	}
+	p.reusable = req.GetReusableLeases()
+	p.lostAt = time.Time{}
 	p.lastSeen = c.now()
 	p.registrations++
 	p.seeded = false
@@ -837,6 +959,9 @@ func (s *workerServer) GetPageConfig(ctx context.Context, req *api.GetPageConfig
 // tells it that no new requests are coming, and when it closes the stream it is
 // forgotten. If the stream ends without that, the pod gets no requests until it
 // registers again: it probably died.
+//
+// A pod that says "leaving" as well goes on serving until its requests stop. It
+// still gets some while there is no other pod.
 func (s *workerServer) Heartbeat(stream api.WorkerService_HeartbeatServer) error {
 	c := s.c
 	claims, err := c.authClaims(stream.Context())
@@ -858,9 +983,7 @@ func (s *workerServer) Heartbeat(stream api.WorkerService_HeartbeatServer) error
 	for {
 		req, err := stream.Recv()
 		if err != nil {
-			if pl.shared {
-				c.streamEnded(pl, podName, session)
-			}
+			c.streamEnded(pl, podName, session)
 			return nil // client closed or errored; end the stream
 		}
 
@@ -869,14 +992,26 @@ func (s *workerServer) Heartbeat(stream api.WorkerService_HeartbeatServer) error
 
 		pl.mu.Lock()
 		p := pl.pods[podName]
-		if p == nil && pl.shared {
+		if p == nil && (pl.shared || req.GetState() != "draining") || p != nil && p.seeded {
+			// It would get no requests. One of a tenant that is draining was
+			// deleted, and only wants to hear that it may go.
 			pl.mu.Unlock()
 			return status.Error(codes.FailedPrecondition, "controller: pod is not registered")
 		}
 		if p != nil {
 			p.lastSeen = c.now()
-			if pl.shared && req.GetState() == "draining" {
+			p.reported, p.lastBeat = req.GetInFlight(), c.now()
+			if p.reported > 0 && p.inFlight == 0 {
+				p.idleSince = c.now()
+			}
+			switch {
+			case req.GetLeaving():
+				p.leaving = true
+			case req.GetState() == "draining" && p.phase != phaseDraining:
+				// It refuses requests: told so by a controller before this one, or
+				// a shim of an older version that leaves.
 				p.phase = phaseDraining
+				p.drainDeadline = c.now().Add(c.opts.DrainGrace)
 			}
 			loaded := make(map[string]string, len(req.GetLoadedPages()))
 			for _, lp := range req.GetLoadedPages() {
@@ -896,7 +1031,7 @@ func (s *workerServer) Heartbeat(stream api.WorkerService_HeartbeatServer) error
 
 			if p.phase == phaseDraining {
 				resp.Drain = true
-				deleteIdle = p.inFlight == 0 && !pl.shared
+				deleteIdle = p.inFlight == 0 && p.reported == 0 && !pl.shared
 			}
 			if c.jwtNeedsRenewal(p) {
 				if nj, ierr := workerauth.IssueClaims(c.opts.SigningKey, *claims, c.opts.WorkerJWTTTL); ierr == nil {
@@ -908,6 +1043,7 @@ func (s *workerServer) Heartbeat(stream api.WorkerService_HeartbeatServer) error
 		pl.mu.Unlock()
 
 		if err := stream.Send(&resp); err != nil {
+			c.streamEnded(pl, podName, session)
 			return err
 		}
 		if deleteIdle {
@@ -961,6 +1097,7 @@ func (c *Controller) deletePod(pl *pool, name string) {
 	_ = c.opts.Pods.Delete(c.ctx, name)
 	c.dropLeasesForPod(name)
 	pl.signalSlot()
+	c.refill(pl)
 }
 
 // ---- event constructors -------------------------------------------------

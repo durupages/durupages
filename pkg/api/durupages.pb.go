@@ -254,7 +254,17 @@ type Lease struct {
 	// request_id correlates usage events and response headers.
 	RequestId string `protobuf:"bytes,6,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
 	// signature authenticates the lease towards the worker shim.
-	Signature     string `protobuf:"bytes,7,opt,name=signature,proto3" json:"signature,omitempty"`
+	Signature string `protobuf:"bytes,7,opt,name=signature,proto3" json:"signature,omitempty"`
+	// reuse_ms is for how long the router may keep the slot and use it for further
+	// requests of the page, one at a time, instead of releasing it after the first
+	// (0 = it may not). It releases a slot that was idle for idle_ms.
+	ReuseMs int64 `protobuf:"varint,8,opt,name=reuse_ms,json=reuseMs,proto3" json:"reuse_ms,omitempty"`
+	IdleMs  int64 `protobuf:"varint,9,opt,name=idle_ms,json=idleMs,proto3" json:"idle_ms,omitempty"`
+	// standby_ms is for how long the router may still use the lease while the
+	// controller cannot be reached, then without a slot (0 = it may not).
+	//
+	// Requests after the first carry a request ID that the router chooses.
+	StandbyMs     int64 `protobuf:"varint,10,opt,name=standby_ms,json=standbyMs,proto3" json:"standby_ms,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -336,6 +346,27 @@ func (x *Lease) GetSignature() string {
 		return x.Signature
 	}
 	return ""
+}
+
+func (x *Lease) GetReuseMs() int64 {
+	if x != nil {
+		return x.ReuseMs
+	}
+	return 0
+}
+
+func (x *Lease) GetIdleMs() int64 {
+	if x != nil {
+		return x.IdleMs
+	}
+	return 0
+}
+
+func (x *Lease) GetStandbyMs() int64 {
+	if x != nil {
+		return x.StandbyMs
+	}
+	return 0
 }
 
 type AcquireSlotEvent struct {
@@ -437,8 +468,10 @@ func (*AcquireSlotEvent_Granted) isAcquireSlotEvent_Event() {}
 func (*AcquireSlotEvent_Timeout_) isAcquireSlotEvent_Event() {}
 
 type ReleaseSlotRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	LeaseId       string                 `protobuf:"bytes,1,opt,name=lease_id,json=leaseId,proto3" json:"lease_id,omitempty"`
+	state   protoimpl.MessageState `protogen:"open.v1"`
+	LeaseId string                 `protobuf:"bytes,1,opt,name=lease_id,json=leaseId,proto3" json:"lease_id,omitempty"`
+	// unreachable tells that the router could not connect to the lease's endpoint.
+	Unreachable   bool `protobuf:"varint,2,opt,name=unreachable,proto3" json:"unreachable,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -478,6 +511,13 @@ func (x *ReleaseSlotRequest) GetLeaseId() string {
 		return x.LeaseId
 	}
 	return ""
+}
+
+func (x *ReleaseSlotRequest) GetUnreachable() bool {
+	if x != nil {
+		return x.Unreachable
+	}
+	return false
 }
 
 type ReleaseSlotResponse struct {
@@ -828,9 +868,11 @@ type RegisterRequest struct {
 	TenantId string `protobuf:"bytes,1,opt,name=tenant_id,json=tenantId,proto3" json:"tenant_id,omitempty"`
 	PodName  string `protobuf:"bytes,2,opt,name=pod_name,json=podName,proto3" json:"pod_name,omitempty"`
 	// endpoint the shim serves requests on (host:port).
-	Endpoint      string `protobuf:"bytes,3,opt,name=endpoint,proto3" json:"endpoint,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Endpoint string `protobuf:"bytes,3,opt,name=endpoint,proto3" json:"endpoint,omitempty"`
+	// reusable_leases tells that the shim accepts a lease more than once.
+	ReusableLeases bool `protobuf:"varint,4,opt,name=reusable_leases,json=reusableLeases,proto3" json:"reusable_leases,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *RegisterRequest) Reset() {
@@ -882,6 +924,13 @@ func (x *RegisterRequest) GetEndpoint() string {
 		return x.Endpoint
 	}
 	return ""
+}
+
+func (x *RegisterRequest) GetReusableLeases() bool {
+	if x != nil {
+		return x.ReusableLeases
+	}
+	return false
 }
 
 type RegisterResponse struct {
@@ -997,7 +1046,10 @@ type HeartbeatRequest struct {
 	LoadedPages []*LoadedPage `protobuf:"bytes,3,rep,name=loaded_pages,json=loadedPages,proto3" json:"loaded_pages,omitempty"`
 	// busy_tenants are those whose requests wait for the CPU behind each other.
 	// The controller gives further ones to other pods, as far as it can.
-	BusyTenants   []string `protobuf:"bytes,4,rep,name=busy_tenants,json=busyTenants,proto3" json:"busy_tenants,omitempty"`
+	BusyTenants []string `protobuf:"bytes,4,rep,name=busy_tenants,json=busyTenants,proto3" json:"busy_tenants,omitempty"`
+	// leaving goes with the state "draining": the pod was told to stop, but serves
+	// until its requests have moved to other pods.
+	Leaving       bool `protobuf:"varint,5,opt,name=leaving,proto3" json:"leaving,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1058,6 +1110,13 @@ func (x *HeartbeatRequest) GetBusyTenants() []string {
 		return x.BusyTenants
 	}
 	return nil
+}
+
+func (x *HeartbeatRequest) GetLeaving() bool {
+	if x != nil {
+		return x.Leaving
+	}
+	return false
 }
 
 type HeartbeatResponse struct {
@@ -1319,7 +1378,7 @@ const file_pkg_api_durupages_proto_rawDesc = "" +
 	"has_worker\x18\x04 \x01(\bR\thasWorker\"J\n" +
 	"\x12AcquireSlotRequest\x12\x1b\n" +
 	"\ttenant_id\x18\x01 \x01(\tR\btenantId\x12\x17\n" +
-	"\apage_id\x18\x02 \x01(\tR\x06pageId\"\xe3\x01\n" +
+	"\apage_id\x18\x02 \x01(\tR\x06pageId\"\xb6\x02\n" +
 	"\x05Lease\x12\x19\n" +
 	"\blease_id\x18\x01 \x01(\tR\aleaseId\x12\x1a\n" +
 	"\bendpoint\x18\x02 \x01(\tR\bendpoint\x12\x17\n" +
@@ -1328,7 +1387,12 @@ const file_pkg_api_durupages_proto_rawDesc = "" +
 	"\x10deadline_unix_ms\x18\x05 \x01(\x03R\x0edeadlineUnixMs\x12\x1d\n" +
 	"\n" +
 	"request_id\x18\x06 \x01(\tR\trequestId\x12\x1c\n" +
-	"\tsignature\x18\a \x01(\tR\tsignature\"\x82\x02\n" +
+	"\tsignature\x18\a \x01(\tR\tsignature\x12\x19\n" +
+	"\breuse_ms\x18\b \x01(\x03R\areuseMs\x12\x17\n" +
+	"\aidle_ms\x18\t \x01(\x03R\x06idleMs\x12\x1d\n" +
+	"\n" +
+	"standby_ms\x18\n" +
+	" \x01(\x03R\tstandbyMs\"\x82\x02\n" +
 	"\x10AcquireSlotEvent\x12?\n" +
 	"\x06queued\x18\x01 \x01(\v2%.durupages.v1.AcquireSlotEvent.QueuedH\x00R\x06queued\x12/\n" +
 	"\agranted\x18\x02 \x01(\v2\x13.durupages.v1.LeaseH\x00R\agranted\x12B\n" +
@@ -1336,9 +1400,10 @@ const file_pkg_api_durupages_proto_rawDesc = "" +
 	"\x06Queued\x12\x1a\n" +
 	"\bposition\x18\x01 \x01(\x03R\bposition\x1a\t\n" +
 	"\aTimeoutB\a\n" +
-	"\x05event\"/\n" +
+	"\x05event\"Q\n" +
 	"\x12ReleaseSlotRequest\x12\x19\n" +
-	"\blease_id\x18\x01 \x01(\tR\aleaseId\"\x15\n" +
+	"\blease_id\x18\x01 \x01(\tR\aleaseId\x12 \n" +
+	"\vunreachable\x18\x02 \x01(\bR\vunreachable\"\x15\n" +
 	"\x13ReleaseSlotResponse\"E\n" +
 	"\x14GetPageConfigRequest\x12\x17\n" +
 	"\apage_id\x18\x01 \x01(\tR\x06pageId\x12\x14\n" +
@@ -1366,23 +1431,25 @@ const file_pkg_api_durupages_proto_rawDesc = "" +
 	"\fJoinResponse\x12\x1d\n" +
 	"\n" +
 	"worker_jwt\x18\x01 \x01(\tR\tworkerJwt\x12(\n" +
-	"\x10lease_public_key\x18\x02 \x01(\fR\x0eleasePublicKey\"e\n" +
+	"\x10lease_public_key\x18\x02 \x01(\fR\x0eleasePublicKey\"\x8e\x01\n" +
 	"\x0fRegisterRequest\x12\x1b\n" +
 	"\ttenant_id\x18\x01 \x01(\tR\btenantId\x12\x19\n" +
 	"\bpod_name\x18\x02 \x01(\tR\apodName\x12\x1a\n" +
-	"\bendpoint\x18\x03 \x01(\tR\bendpoint\"P\n" +
+	"\bendpoint\x18\x03 \x01(\tR\bendpoint\x12'\n" +
+	"\x0freusable_leases\x18\x04 \x01(\bR\x0ereusableLeases\"P\n" +
 	"\x10RegisterResponse\x12<\n" +
 	"\x1aheartbeat_interval_seconds\x18\x01 \x01(\x03R\x18heartbeatIntervalSeconds\"g\n" +
 	"\n" +
 	"LoadedPage\x12\x17\n" +
 	"\apage_id\x18\x01 \x01(\tR\x06pageId\x12#\n" +
 	"\rdeployment_id\x18\x02 \x01(\tR\fdeploymentId\x12\x1b\n" +
-	"\ttenant_id\x18\x03 \x01(\tR\btenantId\"\xa5\x01\n" +
+	"\ttenant_id\x18\x03 \x01(\tR\btenantId\"\xbf\x01\n" +
 	"\x10HeartbeatRequest\x12\x14\n" +
 	"\x05state\x18\x01 \x01(\tR\x05state\x12\x1b\n" +
 	"\tin_flight\x18\x02 \x01(\x03R\binFlight\x12;\n" +
 	"\floaded_pages\x18\x03 \x03(\v2\x18.durupages.v1.LoadedPageR\vloadedPages\x12!\n" +
-	"\fbusy_tenants\x18\x04 \x03(\tR\vbusyTenants\"J\n" +
+	"\fbusy_tenants\x18\x04 \x03(\tR\vbusyTenants\x12\x18\n" +
+	"\aleaving\x18\x05 \x01(\bR\aleaving\"J\n" +
 	"\x11HeartbeatResponse\x12\x14\n" +
 	"\x05drain\x18\x01 \x01(\bR\x05drain\x12\x1f\n" +
 	"\vrenewed_jwt\x18\x02 \x01(\tR\n" +

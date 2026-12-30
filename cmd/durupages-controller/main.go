@@ -32,6 +32,7 @@ import (
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
 
+	"github.com/durupages/durupages/internal/rpc"
 	"github.com/durupages/durupages/internal/version"
 	"github.com/durupages/durupages/pkg/adminapi"
 	"github.com/durupages/durupages/pkg/controller"
@@ -114,6 +115,10 @@ type config struct {
 	workerSA        string
 	workerCPULimit  string
 	workerMemLimit  string
+
+	workerCPURequest string
+	workerMemRequest string
+	leaseReuse       time.Duration
 	// workerPodOverridesFile holds cluster-wide worker pod configuration (node
 	// selector, tolerations, affinity, DNS, priority, annotations, labels) as a
 	// controller.WorkerPodOverrides-shaped YAML file. Empty = none.
@@ -210,12 +215,15 @@ func parseConfig(args []string, env getenv) (config, error) {
 		// Default resolved after parsing: see below.
 		advertiseControllerTLS = fs.Bool("advertise-controller-tls", false, "tell workers this controller serves TLS (default: whether --tls-cert-file is set)")
 
-		kubeconfig      = fs.String("kubeconfig", envOr(env, "KUBECONFIG", ""), "kubeconfig path (empty = in-cluster)")
-		workerNamespace = fs.String("worker-namespace", envOr(env, "DURUPAGES_WORKER_NAMESPACE", "durupages-workers"), "namespace for worker pods")
-		workerImage     = fs.String("worker-image", envOr(env, "DURUPAGES_WORKER_IMAGE", ""), "worker image (shim + workerd) (required)")
-		workerSA        = fs.String("worker-service-account", envOr(env, "DURUPAGES_WORKER_SA", "durupages-worker-noperm"), "worker pod service account")
-		workerCPULimit  = fs.String("worker-cpu-limit", envOr(env, "DURUPAGES_WORKER_CPU_LIMIT", "1"), "default worker pod CPU limit")
-		workerMemLimit  = fs.String("worker-mem-limit", envOr(env, "DURUPAGES_WORKER_MEM_LIMIT", "512Mi"), "default worker pod memory limit")
+		kubeconfig       = fs.String("kubeconfig", envOr(env, "KUBECONFIG", ""), "kubeconfig path (empty = in-cluster)")
+		workerNamespace  = fs.String("worker-namespace", envOr(env, "DURUPAGES_WORKER_NAMESPACE", "durupages-workers"), "namespace for worker pods")
+		workerImage      = fs.String("worker-image", envOr(env, "DURUPAGES_WORKER_IMAGE", ""), "worker image (shim + workerd) (required)")
+		workerSA         = fs.String("worker-service-account", envOr(env, "DURUPAGES_WORKER_SA", "durupages-worker-noperm"), "worker pod service account")
+		workerCPULimit   = fs.String("worker-cpu-limit", envOr(env, "DURUPAGES_WORKER_CPU_LIMIT", "1"), "default worker pod CPU limit")
+		workerMemLimit   = fs.String("worker-mem-limit", envOr(env, "DURUPAGES_WORKER_MEM_LIMIT", "512Mi"), "default worker pod memory limit")
+		workerCPURequest = fs.String("worker-cpu-request", envOr(env, "DURUPAGES_WORKER_CPU_REQUEST", ""), "CPU the scheduler reserves for a worker pod (empty = as much as its limit)")
+		workerMemRequest = fs.String("worker-mem-request", envOr(env, "DURUPAGES_WORKER_MEM_REQUEST", ""), "memory the scheduler reserves for a worker pod (empty = as much as its limit)")
+		leaseReuse       = fs.String("lease-reuse", envOr(env, "DURUPAGES_LEASE_REUSE", "30s"), "how long routers may keep a worker slot for further requests of a page (0 = ask for every request)")
 		// Read once at startup: the file is a mounted ConfigMap whose change
 		// restarts this pod anyway.
 		workerPodOverridesFile = fs.String("worker-pod-overrides-file", envOr(env, "DURUPAGES_WORKER_POD_OVERRIDES_FILE", ""),
@@ -313,6 +321,7 @@ func parseConfig(args []string, env getenv) (config, error) {
 		hubLogAdvertiseSNI:      *hubLogAdvertiseSNI,
 		kubeconfig:              *kubeconfig, workerNamespace: *workerNamespace, workerImage: *workerImage,
 		workerSA: *workerSA, workerCPULimit: *workerCPULimit, workerMemLimit: *workerMemLimit,
+		workerCPURequest: *workerCPURequest, workerMemRequest: *workerMemRequest,
 		workerPodOverridesFile: *workerPodOverridesFile,
 		defaults: controller.Defaults{
 			QueueTimeout: *defQueueTimeout, MaxQueueTimeout: *maxQueueTimeout,
@@ -338,6 +347,12 @@ func parseConfig(args []string, env getenv) (config, error) {
 	var err error
 	if cfg.sharedPools, err = parseSharedPools(*sharedPools); err != nil {
 		return config{}, err
+	}
+	if cfg.leaseReuse, err = time.ParseDuration(*leaseReuse); err != nil || cfg.leaseReuse < 0 {
+		return config{}, fmt.Errorf("--lease-reuse %q is not a duration such as 30s", *leaseReuse)
+	}
+	if cfg.leaseReuse == 0 {
+		cfg.leaseReuse = -1 // what the library takes for "not at all"
 	}
 	if cfg.cpuLimit != "" {
 		if d, err := time.ParseDuration(cfg.cpuLimit); err != nil || d < 0 {
@@ -476,6 +491,8 @@ func run(cfg config) error {
 		Generation:         fmt.Sprintf("g%d", time.Now().Unix()),
 		DefaultCPULimit:    cfg.workerCPULimit,
 		DefaultMemLimit:    cfg.workerMemLimit,
+		CPURequest:         cfg.workerCPURequest,
+		MemRequest:         cfg.workerMemRequest,
 		CommonPodOverrides: podOverrides,
 	})
 	if err != nil {
@@ -504,13 +521,14 @@ func run(cfg config) error {
 		RequestCPULimit:      cfg.cpuLimit,
 		WorkerdThreads:       cfg.threads,
 		SharedPools:          cfg.sharedPools,
+		LeaseReuse:           cfg.leaseReuse,
 		PodAuth:              pods,
 	})
 	if err != nil {
 		return fmt.Errorf("controller: %w", err)
 	}
 
-	var grpcOpts []grpc.ServerOption
+	grpcOpts := rpc.ServerOptions()
 	if cfg.tlsCertFile != "" {
 		// tlsconf.ServerConfig re-reads the pair when it changes on disk, so a
 		// cert-manager renewal takes effect without restarting the controller.
@@ -540,7 +558,9 @@ func run(cfg config) error {
 
 	select {
 	case <-ctx.Done():
-		grpcSrv.GracefulStop()
+		// Without the grace period the workers' heartbeat streams would keep it
+		// from ending, while routers can no longer get anything from it.
+		rpc.Stop(grpcSrv, time.Second)
 		if adminSrv != nil {
 			shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()

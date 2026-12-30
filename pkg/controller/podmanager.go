@@ -3,7 +3,10 @@
 
 package controller
 
-import "context"
+import (
+	"context"
+	"time"
+)
 
 // PodManager abstracts worker pod lifecycle so the dispatcher can be unit
 // tested without a real Kubernetes cluster. The default implementation is
@@ -40,6 +43,9 @@ type PodSpec struct {
 	// means "use the PodManager default".
 	CPULimit string
 	MemLimit string
+	// TerminationGrace is how long the pod may take to stop after it was deleted
+	// (0 = the cluster's default).
+	TerminationGrace time.Duration
 }
 
 // ExistingPod is the reconcile view of a live worker pod.
@@ -58,4 +64,6 @@ type ExistingPod struct {
 	// scaleDownOnce for how it is used to exclude such pods immediately instead
 	// of waiting out an adoption or heartbeat window.
 	Failed bool
+	// Deleting reports a pod that is being deleted.
+	Deleting bool
 }

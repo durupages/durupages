@@ -6,6 +6,7 @@ package controller
 import (
 	"context"
 	"testing"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -496,5 +497,33 @@ func TestKubePodsDeleteMissingIsNoError(t *testing.T) {
 	kp, _ := newKubePodsForTest(t)
 	if err := kp.Delete(context.Background(), "nope"); err != nil {
 		t.Fatalf("delete missing: %v", err)
+	}
+}
+
+func TestKubePodsRequests(t *testing.T) {
+	client := fake.NewSimpleClientset()
+	k, err := NewKubePods(KubePodsOptions{Client: client, Namespace: "ns", Image: "img",
+		DefaultCPULimit: "1", DefaultMemLimit: "512Mi", CPURequest: "200m", MemRequest: "128Mi"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, spec := range map[string]PodSpec{
+		"200m 128Mi": {Name: "a", TenantID: "t", TerminationGrace: 75 * time.Second},
+		"100m 64Mi":  {Name: "b", TenantID: "t", CPULimit: "100m", MemLimit: "64Mi"}, // not above the limit
+	} {
+		if err := k.Create(t.Context(), spec); err != nil {
+			t.Fatal(err)
+		}
+		pod, _ := client.CoreV1().Pods("ns").Get(t.Context(), spec.Name, metav1.GetOptions{})
+		req := pod.Spec.Containers[0].Resources.Requests
+		if got := req.Cpu().String() + " " + req.Memory().String(); got != name {
+			t.Errorf("pod %s: requests %s, want %s", spec.Name, got, name)
+		}
+		if g := pod.Spec.TerminationGracePeriodSeconds; (g != nil) != (spec.TerminationGrace > 0) || g != nil && *g != 75 {
+			t.Errorf("pod %s: grace period %v", spec.Name, g)
+		}
+	}
+	if _, err := NewKubePods(KubePodsOptions{Client: client, Namespace: "ns", Image: "img", CPURequest: "much"}); err == nil {
+		t.Error("an invalid request was accepted")
 	}
 }

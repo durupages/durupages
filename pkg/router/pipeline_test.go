@@ -277,6 +277,7 @@ func TestWorkerRouteProxied(t *testing.T) {
 		t.Fatalf("worker X-DuruPages-Lease = %q, want sig-good", hdr.Get(api.HeaderLease))
 	}
 
+	h.rt.Close() // the release does not hold up the response
 	if rel := ctrl.releasedLeases(); len(rel) != 1 || rel[0] != "lease-42" {
 		t.Fatalf("released leases = %v, want [lease-42]", rel)
 	}
