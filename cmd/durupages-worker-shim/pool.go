@@ -19,6 +19,7 @@ import (
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 
+	"github.com/durupages/durupages/internal/rpc"
 	"github.com/durupages/durupages/pkg/api"
 	"github.com/durupages/durupages/pkg/shim"
 )
@@ -43,7 +44,7 @@ func membership(ctx context.Context, pool, controllerAddr string, controllerTLS 
 	if controllerTLS != nil {
 		creds = credentials.NewTLS(controllerTLS)
 	}
-	conn, err := grpc.NewClient(controllerAddr, grpc.WithTransportCredentials(creds))
+	conn, err := grpc.NewClient(controllerAddr, append(rpc.DialOptions(), grpc.WithTransportCredentials(creds))...)
 	if err != nil {
 		return nil, err
 	}

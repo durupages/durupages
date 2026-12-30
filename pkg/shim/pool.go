@@ -58,14 +58,18 @@ func join(ctx context.Context, client api.WorkerServiceClient, pool string, toke
 }
 
 // leaveQuiet is how long a pod that is leaving has to be without requests before
-// it goes. It is a variable so tests can shorten it.
-var leaveQuiet = time.Second
+// it goes. A router may still use a slot it kept, for LeaseIdle at most. It is a
+// variable so tests can shorten it.
+var leaveQuiet = api.LeaseIdle + time.Second
 
-// leave prepares a pod of a shared pool for its end. It announces that it is
-// draining and goes on serving until the controller has taken note and the
-// requests that were already on their way are done, or DrainTimeout has passed.
-// Nobody notices then that an autoscaler or an update removed the pod.
+// leave prepares the pod for its end. It announces that it is leaving and goes on
+// serving until the controller has taken note and no requests come any more, or
+// DrainTimeout has passed. Nobody notices then that an autoscaler, an update or
+// the drain of a node removed the pod.
 func (s *Shim) leave() {
+	if !s.registered.Load() {
+		return // nobody knows it
+	}
 	s.log().Info(logMsgLeaving, slog.String("pool", s.opts.Pool))
 	deadline := time.After(s.opts.DrainTimeout)
 	s.leaving.Store(true)
@@ -78,12 +82,15 @@ func (s *Shim) leave() {
 		return
 	}
 	quiet := 0
-	for quiet < 10 { // a lease granted just before takes a moment to arrive
-		if n, _ := s.eachTenant(nil); n > 0 {
+	var last time.Time
+	for quiet < 10 {
+		used, busy := s.lastUse()
+		if busy || !used.Equal(last) {
 			quiet = 0
 		} else {
 			quiet++
 		}
+		last = used
 		select {
 		case <-time.After(leaveQuiet / 10):
 		case <-deadline:

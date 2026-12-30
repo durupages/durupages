@@ -565,7 +565,31 @@ static pipeline(3.1 의 2번 경로)은 queue 를 거치지 않고 router 가 �
   lease 발급 시점의 active deployment 로, shim 의 lazy load / 배포 반영(6.3)의 유일한 기준이 됩니다.
   deadline 은 요청 대상 page 의 `RequestTimeout` 기반.
 - router 가 `ReleaseSlot` 을 보내지 못하고 죽어도, controller 는 lease deadline 경과 시 slot 을 회수합니다.
-  이때 해당 worker 의 상태를 신뢰할 수 없으므로 worker 를 drain 후 교체합니다.
+  이때 worker 가 heartbeat 으로 남은 lease 보다 많은 요청을 처리 중이라고 보고하면 상태를 신뢰할 수 없으므로 교체하고,
+  아니면 slot 만 회수합니다.
+
+**Lease 재사용 (평상시):** 요청마다 controller 를 거치지 않도록, router 는 lease 를 HTTP connection pool 처럼
+다룹니다.
+
+- 요청이 끝나도 lease 를 반납하지 않고 같은 page 의 다음 요청에 씁니다. 한 lease 는 한 번에 한 요청만 쓰므로,
+  **동시 요청 수가 늘 때만** controller 에 묻습니다. controller 는 router 가 갖고 있는 lease 도 slot 하나로 세므로
+  autoscaling 과 `MaxConcurrency` 의 의미는 그대로입니다.
+- 5초간 쓰이지 않았거나 받은 지 30초(`--lease-reuse`)가 지나면 반납합니다. deployment 가 바뀐 lease 도 다시 쓰지
+  않으므로, 새 배포는 static 과 마찬가지로 늦어도 resolve 캐시 TTL(10초) 뒤에 반영됩니다.
+- pod 가 바쁘거나 종료 중이면 shim 이 응답에 `X-DuruPages-Move-On` 을 붙입니다. router 는 그 lease 를 반납하고
+  다음 요청의 pod 를 controller 가 고르게 합니다.
+- 다른 곳에서 slot 이 모자랄 수 있으면 재사용을 허용하지 않습니다: 요청 수 제한이 있는 테넌트, 절반 넘게 찬 pod.
+- lease 는 pod 이름에도 묶입니다. pod 의 IP 를 다른 pod 가 물려받아도 요청이 잘못 처리되지 않습니다.
+
+**장애 시 동작:**
+
+- **controller 가 없을 때**: router 는 만료된 resolve 결과(최대 1시간)와 pod 별 마지막 lease(발급 후 10분)로 계속
+  응답합니다. 이동안 동시 요청·pod 수 제한은 적용되지 않습니다. 아는 것이 없는 page 의 요청은 controller 를
+  최대 30초 기다립니다. PostgreSQL 장애도 같게 다루며, 404 로 답하지 않습니다.
+- **pod 가 요청을 받지 못할 때**: 연결이 안 되거나(2초) shim 이 거절하면, 요청이 아직 전달되지 않은 경우에만 다른
+  pod 로 다시 보냅니다. 그래서 POST 등은 두 번 처리되지 않습니다. GET·HEAD·OPTIONS 는 처리하던 pod 가 죽으면 다시
+  보낼 수 있습니다. controller 는 그 pod 를 잠시 피하고 대신할
+  pod 를 만듭니다.
 
 ### 5.4 시퀀스 다이어그램 (dynamic, cold start 포함)
 
@@ -597,7 +621,8 @@ sequenceDiagram
     Note over W: config 재생성 → workerd graceful swap → 요청 처리
     W-->>R: 200 OK
     R-->>C: 200 OK
-    R->>CT: ReleaseSlot(leaseId)
+    Note over R: lease 를 갖고 있다가 blog 의 다음 요청에 사용
+    R->>CT: ReleaseSlot(leaseId) [5초간 요청이 없거나 30초 경과]
 ```
 
 pod 는 **번들 없이 기동해 즉시 Ready** 가 되고, 모든 page 는 **그 page 의 첫 요청에서 lazy load**
@@ -678,7 +703,7 @@ flowchart TB
   - pooling 은 제공하지 않습니다 (worker 는 socket 을 요청 간에 재사용할 수 없으므로 PgBouncer 등을 앞에 둡니다).
     worker pod 의 NetworkPolicy 에도 해당 서버로의 egress 를 별도로 허용해야 합니다 (8장).
 - 순수 static page(worker 없음)는 worker 경로로 lease 가 발급되지 않으므로 로드 대상이 아닙니다.
-- shim 은 controller heartbeat 이 5분간 없으면 self-terminate 합니다 (고아 pod 방지).
+- shim 은 controller heartbeat 이 5분간 없고 요청도 그만큼 없으면 self-terminate 합니다 (고아 pod 방지).
 
 ### 6.2 생명주기
 
@@ -704,7 +729,13 @@ stateDiagram-v2
   pod 교체가 아니라 hot update 로 처리합니다 (6.3).
 - **종료**: `IdleTTL` 동안 요청이 없으면 controller 가 drain → 삭제. drain 은 shim 의 `/drain` 호출로
   신규 lease 차단 후 in-flight 완료를 기다립니다 (graceful, 최대 `RequestTimeout`).
-  pod 교체가 필요한 경우는 worker 이미지 업그레이드, 상태 이상(lease 만료·healthz 실패) 등으로 한정됩니다.
+- **외부에서 삭제** (`kubectl delete`, node drain, HPA): shim 은 SIGTERM 을 받으면 controller 에 `leaving` 을 알리고
+  계속 서비스합니다. controller 는 대신할 pod 를 만들고, 그 pod 가 준비될 때까지만 요청을 더 보냅니다. shim 은 요청이
+  6초간 없으면(최대 `RequestTimeout`) 종료합니다.
+- **예고 없이 사라짐**: heartbeat stream 이 끊기면 즉시 배정을 멈추고 k8s 에서 pod 를 확인합니다. 없거나 실패했으면
+  바로 교체합니다. 아직 있으면 연결만 끊긴 것일 수 있으므로 5초 뒤부터 대신할 pod 를 허용하고, 1분 안에 다시
+  register 하지 않을 때만 삭제합니다. controller 재시작 때도 기존 pod 에 같은 1분을 줍니다.
+- pod 교체가 필요한 경우는 worker 이미지 업그레이드, 상태 이상(lease 만료·healthz 실패) 등으로 한정됩니다.
 
 ### 6.3 Lazy loading · 무중단 deployment 반영 · LRU 축출
 

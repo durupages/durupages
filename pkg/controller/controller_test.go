@@ -508,7 +508,7 @@ func TestReconcileDeletesUnadoptedPod(t *testing.T) {
 	e.c.reconcile(context.Background())
 
 	// Past the adoption window, the periodic pass deletes it.
-	e.clock.Advance(500 * time.Millisecond)
+	e.clock.Advance(e.c.adoptWindow() + time.Second)
 	e.c.scaleDownOnce(context.Background())
 
 	waitFor(t, 2*time.Second, "orphan deleted", func() bool {

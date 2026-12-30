@@ -31,7 +31,7 @@ func (s *Shim) serveProxy(w http.ResponseWriter, r *http.Request) {
 	// Before the lease is verified the only correlation id available is the one
 	// the router put on the wire; after verification the lease claim wins.
 	if s.isDraining() {
-		s.httpError(w, r, http.StatusServiceUnavailable, "draining", logMsgProxyRejected,
+		s.refuse(w, r, http.StatusServiceUnavailable, "draining", logMsgProxyRejected,
 			attrIf(nil, "requestId", requestIDOf(r))...)
 		return
 	}
@@ -47,13 +47,20 @@ func (s *Shim) serveProxy(w http.ResponseWriter, r *http.Request) {
 	// reason string is safe to record.
 	claims, err := workerauth.VerifyLease(s.opts.LeasePubKey, leaseTok)
 	if err != nil {
-		s.httpError(w, r, http.StatusForbidden, "invalid lease", logMsgProxyRejected,
+		s.refuse(w, r, http.StatusForbidden, "invalid lease", logMsgProxyRejected,
 			attrIf([]slog.Attr{slog.String("error", err.Error())},
 				"requestId", requestIDOf(r))...)
 		return
 	}
+	if claims.Pod != "" && claims.Pod != s.opts.PodName {
+		s.refuse(w, r, http.StatusForbidden, "pod mismatch", logMsgProxyRejected,
+			slog.String("requestId", claims.RequestID),
+			slog.String("tenantId", claims.TenantID),
+			slog.String("leasePod", claims.Pod))
+		return
+	}
 	if claims.Pool != s.opts.Pool || (s.opts.Pool == "" && claims.TenantID != s.opts.TenantID) {
-		s.httpError(w, r, http.StatusForbidden, "tenant mismatch", logMsgProxyRejected,
+		s.refuse(w, r, http.StatusForbidden, "tenant mismatch", logMsgProxyRejected,
 			slog.String("requestId", claims.RequestID),
 			slog.String("tenantId", s.opts.TenantID),
 			slog.String("leaseTenantId", claims.TenantID),
@@ -74,6 +81,9 @@ func (s *Shim) serveProxy(w http.ResponseWriter, r *http.Request) {
 
 	pageID := claims.PageID
 	requestID := claims.RequestID
+	if id := requestIDOf(r); claims.Reusable && id != "" {
+		requestID = id // the lease only names its first request
+	}
 	deploymentID := r.Header.Get(api.HeaderDeployment)
 	if deploymentID == "" {
 		s.httpError(w, r, http.StatusBadRequest, "missing deployment", logMsgProxyRejected,
@@ -86,6 +96,7 @@ func (s *Shim) serveProxy(w http.ResponseWriter, r *http.Request) {
 
 	// Tag the context so the bundle load path can stamp the same requestId on
 	// its own log lines (the load is where the interesting failures live).
+	s.hintMoveOn(w, t)
 	ctx := withLease(withRequestID(r.Context(), requestID), leaseTok)
 	li, err := t.acquire(ctx, pageID, deploymentID)
 	if err != nil {
@@ -103,16 +114,30 @@ func (s *Shim) serveProxy(w http.ResponseWriter, r *http.Request) {
 	s.cor.expect(requestID)
 
 	start := s.now()
-	status := s.forward(w, r, li.inst.Endpoint(), pageID, requestID, deploymentID, claims.TenantID)
+	status := s.forward(w, r, li.inst.Endpoint(), pageID, requestID, deploymentID, t)
 	wall := s.now().Sub(start)
 
 	s.recordUsage(r, t, claims, deploymentID, status, start, wall, requestID)
 }
 
+// refuse answers a request that the pod did not touch. The router may send it to
+// another one.
+func (s *Shim) refuse(w http.ResponseWriter, r *http.Request, status int, body, msg string, attrs ...slog.Attr) {
+	w.Header().Set(api.HeaderRefused, "1")
+	s.httpError(w, r, status, body, msg, attrs...)
+}
+
+// hintMoveOn tells the router when further requests are better off elsewhere.
+func (s *Shim) hintMoveOn(w http.ResponseWriter, t *tenant) {
+	if t.busy.Load() || s.leaving.Load() {
+		w.Header().Set(api.HeaderMoveOn, "1")
+	}
+}
+
 // forward proxies r to the runtime instance at endpoint, injecting the trusted
 // page and request-id headers and stripping the lease. It returns the upstream
 // status (or 502 on transport failure).
-func (s *Shim) forward(w http.ResponseWriter, r *http.Request, endpoint, pageID, requestID, deploymentID, tenantID string) int {
+func (s *Shim) forward(w http.ResponseWriter, r *http.Request, endpoint, pageID, requestID, deploymentID string, t *tenant) int {
 	out := r.Clone(r.Context())
 	out.URL.Scheme = "http"
 	out.URL.Host = endpoint
@@ -131,7 +156,7 @@ func (s *Shim) forward(w http.ResponseWriter, r *http.Request, endpoint, pageID,
 		// closed the connection or timed out mid-request.
 		s.httpError(w, r, http.StatusBadGateway, "bad gateway", logMsgProxyFailed,
 			slog.String("requestId", requestID),
-			slog.String("tenantId", tenantID),
+			slog.String("tenantId", t.id),
 			slog.String("pageId", pageID),
 			slog.String("deploymentId", deploymentID),
 			slog.String("endpoint", endpoint),
@@ -140,6 +165,9 @@ func (s *Shim) forward(w http.ResponseWriter, r *http.Request, endpoint, pageID,
 	}
 	defer resp.Body.Close()
 
+	// These speak for the shim. A page must not.
+	resp.Header.Del(api.HeaderRefused)
+	resp.Header.Del(api.HeaderMoveOn)
 	for k, vs := range resp.Header {
 		for _, v := range vs {
 			w.Header().Add(k, v)
@@ -148,6 +176,7 @@ func (s *Shim) forward(w http.ResponseWriter, r *http.Request, endpoint, pageID,
 	if requestID != "" {
 		w.Header().Set(api.HeaderRequestID, requestID)
 	}
+	s.hintMoveOn(w, t)
 	w.WriteHeader(resp.StatusCode)
 	_, _ = io.Copy(w, resp.Body)
 	return resp.StatusCode

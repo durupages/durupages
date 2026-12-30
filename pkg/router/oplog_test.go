@@ -147,7 +147,7 @@ func TestAcquireSlotFailureLogged(t *testing.T) {
 	if rec.Code != http.StatusBadGateway {
 		t.Fatalf("status = %d, want 502", rec.Code)
 	}
-	e := h.oplog.find(t, msgAcquireStream)
+	e := h.oplog.find(t, msgAcquireFailed)
 	if e.Level != slog.LevelError.String() {
 		t.Fatalf("level = %q, want ERROR", e.Level)
 	}

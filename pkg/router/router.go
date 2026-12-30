@@ -116,6 +116,9 @@ type Router struct {
 
 	resolveCache *resolveCache
 	manifests    *manifestCache
+	leases       *leaseBook
+	health       controllerHealth
+	workers      http.RoundTripper
 
 	// usageLog ships StaticAccess records (billing / customer log stream).
 	usageLog *usageLogger
@@ -167,13 +170,17 @@ func New(opts Options) (*Router, error) {
 		manifests:    newManifestCache(manifestCacheSize),
 		usageLog:     newUsageLogger(opts.LogClient, writer, now),
 		logger:       opts.Logger,
+		workers:      newWorkerTransport(),
 	}
+	rt.leases = newLeaseBook(now, rt.releaseSlot)
 	return rt, nil
 }
 
-// Close releases background resources (the LogService batching goroutine). It
-// is safe to call multiple times.
+// Close releases background resources (the LogService batching goroutine) and the
+// worker slots that are kept for further requests. Call it when the last request
+// is done. It is safe to call multiple times.
 func (rt *Router) Close() error {
+	rt.leases.close()
 	rt.usageLog.close()
 	return nil
 }
@@ -247,19 +254,32 @@ func (rt *Router) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	rt.serveStatic(w, r, rl, host, page, m)
 }
 
-// resolve maps host to a PageInfo, using the in-memory TTL cache first.
+// resolve maps host to a PageInfo, using the in-memory TTL cache first. An expired
+// entry has to do while the controller cannot be reached.
 func (rt *Router) resolve(ctx context.Context, host string) (*api.PageInfo, error) {
-	if page, ok := rt.resolveCache.get(host, rt.now()); ok {
-		return page, nil
+	cached, fresh := rt.resolveCache.get(host, rt.now())
+	if fresh {
+		return cached, nil
 	}
-	resp, err := rt.resolver.ResolvePage(ctx, &api.ResolvePageRequest{Host: host})
+	var resp *api.ResolvePageResponse
+	err := rt.ask(ctx, func() (err error) {
+		ctx, cancel := context.WithTimeout(ctx, controllerPatience)
+		defer cancel()
+		resp, err = rt.resolver.ResolvePage(ctx, &api.ResolvePageRequest{Host: host})
+		return err
+	}, func() bool { return cached != nil })
+	if err == nil && resp == nil {
+		return cached, nil
+	}
 	if err != nil {
 		if status.Code(err) == codes.NotFound {
+			rt.resolveCache.remove(host)
 			return nil, errUnknownHost
 		}
 		return nil, err
 	}
 	if resp.GetPage() == nil {
+		rt.resolveCache.remove(host)
 		return nil, errUnknownHost
 	}
 	ttl := rt.resolveTTL

@@ -128,8 +128,7 @@ type Options struct {
 
 	// ScaleDownInterval is the scale-down / reconcile loop period (default 30s).
 	ScaleDownInterval time.Duration
-	// HeartbeatInterval is advertised to shims and drives the reconcile adoption
-	// window (2x this value). Default 10s.
+	// HeartbeatInterval is advertised to shims. Default 10s.
 	HeartbeatInterval time.Duration
 	// PodRegistrationTimeout bounds how long a freshly-created worker pod may
 	// take to register before the controller gives up on it, deletes it and
@@ -149,6 +148,9 @@ type Options struct {
 	// LeaseGrace is the slack added past a lease deadline before the watchdog
 	// force-releases it (default 10s).
 	LeaseGrace time.Duration
+	// LeaseReuse is for how long a router may keep a slot and use it for further
+	// requests of the page (default 30s, negative = not at all).
+	LeaseReuse time.Duration
 	// DrainGrace bounds how long a draining pod is kept for in-flight to finish
 	// before forced deletion (default = RequestTimeout).
 	DrainGrace time.Duration
@@ -234,6 +236,9 @@ func New(opts Options) (*Controller, error) {
 	setDurDefault(&opts.WorkerJWTTTL, time.Hour)
 	setDurDefault(&opts.LeaseGrace, 10*time.Second)
 	setDurDefault(&opts.DrainGrace, d.RequestTimeout)
+	if opts.LeaseReuse == 0 {
+		opts.LeaseReuse = 30 * time.Second
+	}
 
 	shared := make(map[string]SharedPool, len(opts.SharedPools))
 	for _, sp := range opts.SharedPools {

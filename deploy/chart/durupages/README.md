@@ -382,6 +382,7 @@ policy with `networkPolicy.enabled=false` where the CNI has no enforcement.
 | `worker.image.repository` / `.tag` | `ghcr.io/durupages/durupages-worker` / `v<workerd>-duru<n>` | Worker image the controller stamps onto pods |
 | `<component>.image.digest` | `""` | Pin an exact image (`sha256:…`); wins over `.tag`. Applies to `controller`, `router`, `hub`, `worker` |
 | `worker.isolateHeapLimitMb` | `""` | Memory cap of each page in MiB, per thread (`DURUPAGES_ISOLATE_HEAP_LIMIT_MB`); empty = none |
+| `worker.cpuRequest` / `.memRequest` | `""` | What the scheduler reserves for a worker pod (`DURUPAGES_WORKER_CPU_REQUEST`, `DURUPAGES_WORKER_MEM_REQUEST`); empty = as much as the limit |
 | `worker.requestCpuLimit` | `""` | CPU time a request may use (`DURUPAGES_REQUEST_CPU_LIMIT`); empty = `30s`, `"0"` = none |
 | `worker.threads` | `""` | Threads that serve requests in a worker pod (`DURUPAGES_WORKERD_THREADS`); empty = 4 |
 | `worker.bundleMinIdle` | `""` | `DURUPAGES_BUNDLE_MIN_IDLE` propagated to workers |

@@ -21,8 +21,9 @@ func (s *Shim) authCtx(ctx context.Context) context.Context {
 }
 
 // runController registers the pod with the controller and maintains the
-// heartbeat stream. If heartbeats fail continuously for heartbeatFailWindow the
-// shim self-terminates so no orphan pod lingers when the controller is gone.
+// heartbeat stream. If heartbeats fail continuously for heartbeatFailWindow, and
+// no requests came for as long, the shim self-terminates so no orphan pod lingers
+// when the controller is gone. Routers go on without it for a while.
 func (s *Shim) runController(ctx context.Context) {
 	client, closeConn, err := s.workerClient()
 	if err != nil {
@@ -41,14 +42,18 @@ func (s *Shim) runController(ctx context.Context) {
 	for ctx.Err() == nil {
 		// Again after every interruption: a controller that restarted knows
 		// nothing of this pod. One that is leaving has no reason to be known.
+		// Heartbeats without a registration would keep it from ever trying again.
+		var err error
 		if !s.leaving.Load() {
-			s.register(ctx, client)
-		}
-		sentOK, err := s.heartbeatSession(ctx, client)
-		if sentOK {
-			firstFail = time.Time{}
+			err = s.register(ctx, client)
 		}
 		if err == nil {
+			var sentOK bool
+			if sentOK, err = s.heartbeatSession(ctx, client); sentOK {
+				firstFail = time.Time{}
+			}
+		}
+		if err == nil || ctx.Err() != nil {
 			return // ctx cancelled: clean stop
 		}
 		if firstFail.IsZero() {
@@ -59,7 +64,7 @@ func (s *Shim) runController(ctx context.Context) {
 			slog.Bool("tls", s.opts.ControllerTLS != nil),
 			slog.Duration("failingFor", s.now().Sub(firstFail)),
 			slog.String("error", err.Error()))
-		if s.now().Sub(firstFail) >= heartbeatFailWindow {
+		if s.now().Sub(firstFail) >= heartbeatFailWindow && s.unusedFor() >= heartbeatFailWindow {
 			// The pod is about to remove itself. Say so, with the reason: from
 			// the outside this looks like a pod that vanished on its own.
 			s.log().Error(logMsgSelfTerminate,
@@ -79,18 +84,20 @@ func (s *Shim) runController(ctx context.Context) {
 }
 
 // register performs the one-shot Register RPC, retrying briefly. Registration
-// failures are non-fatal: the heartbeat loop keeps trying.
-func (s *Shim) register(ctx context.Context, client api.WorkerServiceClient) {
+// failures are non-fatal: runController keeps trying.
+func (s *Shim) register(ctx context.Context, client api.WorkerServiceClient) (err error) {
 	req := &api.RegisterRequest{
 		TenantId: s.opts.TenantID,
 		PodName:  s.opts.PodName,
 		Endpoint: s.ProxyAddr(),
+
+		ReusableLeases: true,
 	}
 	for attempt := 0; attempt < 3 && ctx.Err() == nil; attempt++ {
-		_, err := client.Register(s.authCtx(ctx), req)
+		_, err = client.Register(s.authCtx(ctx), req)
 		if err == nil {
 			s.registered.Store(true)
-			return
+			return nil
 		}
 		// The last attempt is the one that decides this pod's fate, so it is
 		// the one worth an error. Earlier ones are warnings: a controller that
@@ -104,12 +111,16 @@ func (s *Shim) register(ctx context.Context, client api.WorkerServiceClient) {
 			slog.Bool("tls", s.opts.ControllerTLS != nil),
 			slog.Int("attempt", attempt+1),
 			slog.String("error", err.Error()))
+		if attempt == 2 {
+			break // runController waits as well
+		}
 		select {
 		case <-ctx.Done():
-			return
+			return err
 		case <-time.After(time.Second):
 		}
 	}
+	return err
 }
 
 // heartbeatSession runs one heartbeat stream until it errors or ctx is
@@ -180,6 +191,30 @@ func (s *Shim) heartbeatSession(ctx context.Context, client api.WorkerServiceCli
 	}
 }
 
+// lastUse is when a request last began or ended, and whether there is one now.
+func (s *Shim) lastUse() (last time.Time, busy bool) {
+	for _, t := range s.allTenants() {
+		t.mu.Lock()
+		if t.current != nil && atomic.LoadInt64(&t.current.inFlight) > 0 {
+			busy = true
+		}
+		if t.lastUsed.After(last) {
+			last = t.lastUsed
+		}
+		t.mu.Unlock()
+	}
+	return last, busy
+}
+
+// unusedFor is how long the pod has had no request.
+func (s *Shim) unusedFor() time.Duration {
+	last, busy := s.lastUse()
+	if busy {
+		return 0
+	}
+	return s.now().Sub(last)
+}
+
 // beatNow sends the next heartbeat without waiting for its turn.
 func (s *Shim) beatNow() {
 	select {
@@ -210,6 +245,7 @@ func (s *Shim) heartbeatRequest() *api.HeartbeatRequest {
 		InFlight:    inFlight,
 		LoadedPages: loaded,
 		BusyTenants: busy,
+		Leaving:     s.leaving.Load() && !s.isDraining(),
 	}
 }
 
@@ -218,7 +254,7 @@ func (s *Shim) applyHeartbeatResponse(resp *api.HeartbeatResponse) {
 	if resp == nil {
 		return
 	}
-	if resp.GetDrain() && s.opts.Pool == "" {
+	if resp.GetDrain() && s.opts.Pool == "" && !s.leaving.Load() {
 		s.setDraining(true)
 	}
 	if jwt := resp.GetRenewedJwt(); jwt != "" {

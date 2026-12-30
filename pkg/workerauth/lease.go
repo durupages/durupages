@@ -28,6 +28,12 @@ type LeaseClaims struct {
 	// Pool is the shared pool the request was assigned to, empty for a tenant's
 	// own pods.
 	Pool string
+	// Pod is the only pod that accepts the lease. Another one may have got its
+	// address in the meantime. Empty when the pod does not check it.
+	Pod string
+	// Reusable tells that the lease is good for further requests of the page. Each
+	// has an ID of its own then, which the router chooses.
+	Reusable bool
 }
 
 type leaseRegisteredClaims struct {
@@ -37,6 +43,8 @@ type leaseRegisteredClaims struct {
 	Deployment string `json:"dep"`
 	Request    string `json:"req"`
 	Pool       string `json:"pool,omitempty"`
+	Pod        string `json:"pod,omitempty"`
+	Reusable   bool   `json:"reuse,omitempty"`
 }
 
 // IssueLease signs lease claims with the controller's ed25519 key. The ttl
@@ -57,6 +65,8 @@ func IssueLease(priv ed25519.PrivateKey, c LeaseClaims, ttl time.Duration) (stri
 		Deployment: c.DeploymentID,
 		Request:    c.RequestID,
 		Pool:       c.Pool,
+		Pod:        c.Pod,
+		Reusable:   c.Reusable,
 	}
 	return jwt.NewWithClaims(jwt.SigningMethodEdDSA, claims).SignedString(priv)
 }
@@ -83,5 +93,7 @@ func VerifyLease(pub ed25519.PublicKey, token string) (*LeaseClaims, error) {
 		DeploymentID: claims.Deployment,
 		RequestID:    claims.Request,
 		Pool:         claims.Pool,
+		Pod:          claims.Pod,
+		Reusable:     claims.Reusable,
 	}, nil
 }
