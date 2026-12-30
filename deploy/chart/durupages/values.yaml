@@ -229,7 +229,7 @@ worker:
   #    own version, <workerd release>-duru<revision>, not the chart's.
   image:
     repository: ghcr.io/durupages/durupages-worker
-    tag: "v1.20261225.1-duru1"
+    tag: "v1.20261225.1-duru2"
     # -- Pin an exact image by digest ("sha256:..."). Takes precedence
     #    over tag, which is a moving pointer the registry can repoint.
     digest: ""
