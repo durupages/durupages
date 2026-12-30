@@ -367,19 +367,21 @@ traffic_stop "worker pod killed" 12
 if [[ "${E2E_TLS}" == "1" ]]; then
   scenario "8. TLS actually in use between components"
 
-  if docker logs durupages-hub 2>&1 | grep -qE '"msg":"bundle HTTP listening".*"tls":true'; then
+  # Not grep -q: it stops reading at the first match, which makes docker logs, and
+  # with pipefail the whole pipe, fail when the log is long.
+  if docker logs durupages-hub 2>&1 | grep -E '"msg":"bundle HTTP listening".*"tls":true' >/dev/null; then
     c_pass "hub bundle listener served TLS"
   else
     c_fail "hub bundle listener did not report TLS: $(docker logs durupages-hub 2>&1 | grep -m1 'bundle HTTP listening')"
   fi
 
-  if docker logs durupages-hub 2>&1 | grep -qE '"msg":"log ingest gRPC listening".*"tls":true'; then
+  if docker logs durupages-hub 2>&1 | grep -E '"msg":"log ingest gRPC listening".*"tls":true' >/dev/null; then
     c_pass "hub log ingest listener served TLS"
   else
     c_fail "hub log ingest listener did not report TLS"
   fi
 
-  if docker logs durupages-controller 2>&1 | grep -q "tls=true"; then
+  if docker logs durupages-controller 2>&1 | grep "tls=true" >/dev/null; then
     c_pass "controller gRPC served TLS"
   else
     c_fail "controller did not report TLS: $(docker logs durupages-controller 2>&1 | grep -m1 'controller listening')"
