@@ -119,6 +119,7 @@ type Router struct {
 	leases       *leaseBook
 	health       controllerHealth
 	workers      http.RoundTripper
+	pods         *podWatch
 
 	// usageLog ships StaticAccess records (billing / customer log stream).
 	usageLog *usageLogger
@@ -173,6 +174,7 @@ func New(opts Options) (*Router, error) {
 		workers:      newWorkerTransport(),
 	}
 	rt.leases = newLeaseBook(now, rt.releaseSlot)
+	rt.pods = newPodWatch(rt.podGone)
 	return rt, nil
 }
 
