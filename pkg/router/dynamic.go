@@ -196,8 +196,10 @@ var errRefused = errors.New("router: the worker pod refused the request")
 // logged; the endpoint is logged in redacted form (any URL userinfo stripped).
 func (rt *Router) proxyToWorker(w http.ResponseWriter, r *http.Request, rl *reqLog, lease *lease, canRetry func() bool) (retry error) {
 	moveOn := true // unless there is a response that says otherwise
+	ctx := r.Context()
+	podGone := func() bool { return context.Cause(ctx) == errPodGone }
 	defer func() { // also when ServeHTTP panics because the client is gone
-		if retry != nil {
+		if retry != nil || podGone() {
 			rt.leases.failed(lease)
 		} else {
 			rt.leases.done(lease, moveOn)
@@ -249,10 +251,17 @@ func (rt *Router) proxyToWorker(w http.ResponseWriter, r *http.Request, rl *reqL
 		}
 		return nil
 	}
-	ctx, hadConn := watchConn(r.Context())
+	ctx, done := rt.pods.watch(ctx, lease.GetEndpoint(), target.Host)
+	defer done()
+	reqCtx, hadConn := watchConn(ctx)
 	proxy.ErrorHandler = func(rw http.ResponseWriter, _ *http.Request, err error) {
-		untouched := errors.Is(err, errRefused) || notConnected(err) && (!hadConn() || isSafe(r.Method))
-		if r.Context().Err() == nil && untouched {
+		if podGone() {
+			err = errPodGone
+		}
+		// Whether a pod that is gone began with the request is unknown.
+		again := errors.Is(err, errRefused) ||
+			(notConnected(err) || podGone()) && (!hadConn() || isSafe(r.Method) && canRetry())
+		if r.Context().Err() == nil && again {
 			rt.logEvent(r, rl, slog.LevelWarn, msgNextPod,
 				slog.String("endpoint", endpoint),
 				slog.String("leaseId", lease.GetLeaseId()),
@@ -267,6 +276,19 @@ func (rt *Router) proxyToWorker(w http.ResponseWriter, r *http.Request, rl *reqL
 			slog.Any("error", err))
 		http.Error(rw, "502 bad gateway", http.StatusBadGateway)
 	}
-	proxy.ServeHTTP(w, r.WithContext(ctx))
+	proxy.ServeHTTP(w, r.WithContext(reqCtx))
 	return retry
+}
+
+// podGone is called when a pod has gone silent, before its requests end. Nothing is
+// to go there any more.
+func (rt *Router) podGone(endpoint string, requests int) {
+	if u, err := url.Parse(endpoint); err == nil {
+		rt.log().Warn(msgPodGone, slog.String("endpoint", u.Redacted()), slog.Int("requests", requests))
+	}
+	rt.leases.drop(endpoint)
+	// Of all pods, as there is no way to choose. The others get new ones.
+	if t, ok := rt.workers.(interface{ CloseIdleConnections() }); ok {
+		t.CloseIdleConnections()
+	}
 }

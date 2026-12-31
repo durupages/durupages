@@ -359,6 +359,51 @@ k3s_kubectl delete pod -n "${WORKER_NS}" "${pod}" --force --grace-period=0 >/dev
 sleep 12
 traffic_stop "worker pod killed" 12
 
+# The address of the pod goes dead without a FIN or RST, as when its machine or
+# microVM is gone: nothing tells the router that its connections are.
+silence() { # add|del pod-ip...
+  local ip op="$1"; shift
+  for ip in "$@"; do
+    docker exec "${K3S_CTR}" ip rule "${op}" from "${ip}" blackhole &&
+      docker exec "${K3S_CTR}" ip rule "${op}" to "${ip}" blackhole || c_fail "ip rule ${op} ${ip}"
+  done
+}
+vanish() { # description, command...
+  local what="$1" ips posts failed slowest noticed; shift
+  noticed="$(docker logs durupages-router 2>&1 | grep -c "no longer answers")"
+  read -ra pods <<< "$(app_pod)"
+  read -ra ips <<< "$(k3s_kubectl get pods -n "${WORKER_NS}" "${pods[@]}" -o jsonpath='{.items[*].status.podIP}{.status.podIP}')"
+  ((${#ips[@]} > 0 && ${#ips[@]} == ${#pods[@]})) || c_fail "addresses of ${pods[*]}: ${ips[*]}"
+  traffic_start app
+  posts="$(mktemp)"
+  (while [[ ! -e "${TRAFFIC}/stop" ]]; do
+    curl -s --max-time 60 -o /dev/null -w '%{http_code} %{time_total}\n' -d x=1 -H "Host: app.${PAGES_DOMAIN}" "${ROUTER_URL}/api/hello" >> "${posts}"
+    sleep 0.05
+  done) & TRAFFIC_PIDS+=($!)
+  sleep 1
+  silence add "${ips[@]}"
+  "$@" >/dev/null 2>&1
+  sleep 20
+  traffic_stop "${what}" 12
+  # It is unknown whether the pod got to a POST, so that one may fail, but soon.
+  failed="$(grep -vc '^200 ' "${posts}")"
+  slowest="$(cut -d' ' -f2 "${posts}" | sort -g | tail -1)"
+  if ((failed <= 1)) && ! grep -q '^000 ' "${posts}" && awk "BEGIN{exit !(${slowest} < 12)}"; then
+    c_pass "${what}: $(wc -l < "${posts}") POST requests, ${failed} failed, the slowest took ${slowest}s"
+  else
+    c_fail "${what}: ${failed} of $(wc -l < "${posts}") POST requests failed, the slowest took ${slowest}s"
+  fi
+  if (($(docker logs durupages-router 2>&1 | grep -c "no longer answers") > noticed)); then
+    c_pass "${what}: the router noticed"
+  else
+    c_fail "${what}: the router did not notice"
+  fi
+  silence del "${ips[@]}"
+}
+delete_app_pods() { k3s_kubectl delete pod -n "${WORKER_NS}" "${pods[@]}" --force --grace-period=0; }
+vanish "worker pod deleted and silent" delete_app_pods
+vanish "worker pod silent" true
+
 # ---------------------------------------------------------------------------
 # Scenario 8 (TLS runs only): prove the traffic between components was actually
 # encrypted. Without this the TLS run could pass while silently falling back to

@@ -156,18 +156,23 @@ func (b *leaseBook) done(k *lease, moveOn bool) {
 	p.idle = append(p.idle, k)
 }
 
-// failed takes a lease back whose pod did not accept the request. Nothing is sent
-// to its endpoint any more until the controller says so again. It waits for the
-// controller to take note, so that the next lease is for another pod.
+// failed takes a lease back whose pod did not accept the request, or is gone.
+// Nothing is sent to its endpoint any more until the controller says so again. It
+// waits for the controller to take note, so that the next lease is for another pod.
 func (b *leaseBook) failed(k *lease) {
-	b.mu.Lock()
-	for _, p := range b.pages {
-		b.releaseIdle(p, k.GetEndpoint())
-		p.standby = without(p.standby, k.GetEndpoint())
-	}
-	b.mu.Unlock()
+	b.drop(k.GetEndpoint())
 	if k.slot {
 		b.release(k.Lease, true)
+	}
+}
+
+// drop forgets the leases for an endpoint that no request has.
+func (b *leaseBook) drop(endpoint string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for _, p := range b.pages {
+		b.releaseIdle(p, endpoint)
+		p.standby = without(p.standby, endpoint)
 	}
 }
 
